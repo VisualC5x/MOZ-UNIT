@@ -1,0 +1,10 @@
+{
+    "geode": "4.10.2",
+    "gd": { "win": "2.2074", "android": "2.2074" },
+    "id": "lntb017.mozunit",
+    "name": "MOZ Unit",
+    "version": "v1.2.0",
+    "developer": "lntb017",
+    "description": "Macro bot with separate P1 / P2 recording and .gdr files",
+    "resources": { "sprites": ["resources/*.png"] }
+}

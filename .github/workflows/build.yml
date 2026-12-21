@@ -1,0 +1,67 @@
+name: Build MOZ Unit
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        gd: ['2074', '2081']
+        include:
+          - { target: Win64, os: windows-latest }
+          - { target: Android32, os: ubuntu-latest }
+          - { target: Android64, os: ubuntu-latest }
+        target: [Win64, Android32, Android64]
+    name: GD ${{ matrix.gd }} ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select game version
+        shell: bash
+        run: cp mod.${{ matrix.gd }}.json mod.json
+      - uses: geode-sdk/build-geode-mod@main
+        id: build
+        with:
+          sdk: given
+          target: ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.gd }}-${{ matrix.target }}
+          path: ${{ steps.build.outputs.build-output }}/*.geode
+          if-no-files-found: error
+
+  merge:
+    name: One file for Windows + Android (GD ${{ matrix.gd }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        gd: ['2074', '2081']
+    steps:
+      - uses: robinraju/release-downloader@v1.13
+        with:
+          repository: geode-sdk/cli
+          latest: true
+          fileName: "*-linux.zip"
+          extract: true
+          out-file-path: cli
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-${{ matrix.gd }}-*
+          path: parts
+      - name: Merge platforms
+        shell: bash
+        run: |
+          chmod +x cli/geode
+          mapfile -t files < <(find parts -name '*.geode' | sort)
+          if [ "${#files[@]}" -ne 3 ]; then echo "Expected 3 builds, got ${#files[@]}"; exit 1; fi
+          cli/geode package merge "${files[@]}"
+          mkdir out
+          cp "${files[0]}" out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MOZ-Unit-GD-${{ matrix.gd }}-Windows-Android
+          path: out/*.geode
+          if-no-files-found: error
