@@ -563,6 +563,9 @@ public:
     }
 };
 
+// defined after EditPopup
+static void openEditor(std::filesystem::path const& path, std::function<void()> changed);
+
 // plain one-player bot with every setting in one scrolling list
 class SimpleBotPopup : public MozBase {
     ScrollLayer* m_scroll = nullptr;
@@ -610,7 +613,7 @@ class SimpleBotPopup : public MozBase {
         add("Stop", [] { stopAnalysis("Analysis stopped"); g.mode = Mode::Idle; toast("Stopped"); });
         add("Save", [this] {
             auto path = saveMacro(true, false, "P1");
-            if (!path.empty()) EditPopup::open(path, [self = Ref(this)] { if (self->getParent()) self->later(); });
+            if (!path.empty()) openEditor(path, [self = Ref(this)] { if (self->getParent()) self->later(); });
         });
         add("Clear recording", [this] { stopAnalysis("Analysis stopped"); g.slot[0].clear(); g.mode = Mode::Idle; later(); });
 
@@ -839,6 +842,10 @@ public:
         } else delete p;
     }
 };
+
+static void openEditor(std::filesystem::path const& path, std::function<void()> changed) {
+    EditPopup::open(path, std::move(changed));
+}
 
 class MozPopup : public MozBase {
     CCNode* m_page = nullptr;
