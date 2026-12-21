@@ -5,8 +5,11 @@
 #include <Geode/modify/PauseLayer.hpp>
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/CCScheduler.hpp>
+#include <Geode/modify/PlayerObject.hpp>
+#include <Geode/binding/FMODAudioEngine.hpp>
 #include <gdr/gdr.hpp>
 #include <algorithm>
+#include <cctype>
 #include <ctime>
 #include <map>
 #include <unordered_map>
@@ -57,25 +60,28 @@ struct Bot {
     float speed = 1.f;
     bool loaded = false;
     std::string levelName;
+    bool freeze = false;              // frame advance
+    bool stepOnce = false;
+    int deaths = 0;                   // deaths ignored by noclip
 } g;
 
 // separate sizing for mobile (bigger touch targets) and PC (compact)
 #ifdef GEODE_IS_MOBILE
-constexpr float UI_W = 400.f, UI_H = 255.f;
+constexpr float UI_W = 440.f, UI_H = 281.f;
 #else
-constexpr float UI_W = 360.f, UI_H = 230.f;
+constexpr float UI_W = 400.f, UI_H = 255.f;
 #endif
 constexpr float KX = UI_W / 360.f, KY = UI_H / 230.f;
 static CCPoint at(float x, float y) { return {x * KX, y * KY}; }
 
 // ================= theme =================
-constexpr ccColor3B YELLOW{255, 205, 40};
-constexpr ccColor3B DARK{16, 16, 20};
-constexpr ccColor3B PANEL{27, 27, 34};
-constexpr ccColor3B BUTTON{42, 42, 52};
+constexpr ccColor3B YELLOW{255, 204, 56};
+constexpr ccColor3B DARK{24, 19, 8};
+constexpr ccColor3B PANEL{42, 33, 14};
+constexpr ccColor3B BUTTON{68, 52, 18};
 constexpr ccColor3B RED{255, 80, 80};
-constexpr ccColor3B GREY{135, 135, 150};
-constexpr ccColor3B EDGE{78, 72, 48};
+constexpr ccColor3B GREY{170, 155, 115};
+constexpr ccColor3B EDGE{150, 112, 30};
 
 // rounded box with small corners
 static CCScale9Sprite* box(CCSize size, ccColor3B color, CCPoint pos) {
@@ -120,6 +126,20 @@ static void toast(std::string const& msg) {
     Notification::create(msg, NotificationIcon::Info)->show();
 }
 
+static bool opt(const char* key) {
+    return Mod::get()->getSavedValue<bool>(key, false);
+}
+
+static int clickInterval() {
+    return std::clamp(Mod::get()->getSavedValue<int>("cps-frames", 12), 2, 120);
+}
+
+// any tool that changes how the level plays: progress is not saved then
+static bool toolsActive() {
+    return opt("swift") || opt("clicker") || opt("wavelock") || opt("frameadv") ||
+           opt("noclip-all") || g.speed < 1.f;
+}
+
 // ================= files (.gdr) =================
 static std::filesystem::path macroDir() {
     auto dir = Mod::get()->getSaveDir() / "macros";
@@ -135,10 +155,15 @@ static void saveMacro(bool a, bool b, std::string const& tag) {
     m.duration = m.inputs.back().frame / m.framerate;
     m.levelInfo.id = g.levelID < 0 ? 0 : g.levelID;
     m.levelInfo.name = g.levelName.empty() ? "level" : g.levelName;
-    auto name = fmt::format("{}_{}_{}.gdr", m.levelInfo.id, tag, static_cast<long long>(std::time(nullptr)));
+    std::string title;
+    for (char c : g.levelName)
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == ' ' || c == '-' || c == '_') title += c;
+    if (title.empty()) title = "level";
+    std::string kind = tag.starts_with("P1") ? "P1" : tag.starts_with("P2") ? "P2" : "FULL";
+    auto name = fmt::format("{} [{}] {}.gdr", title, m.levelInfo.id, kind);
     std::error_code ec;
     for (int n = 2; std::filesystem::exists(macroDir() / name, ec); n++)
-        name = fmt::format("{}_{}_{}_{}.gdr", m.levelInfo.id, tag, static_cast<long long>(std::time(nullptr)), n);
+        name = fmt::format("{} [{}] {} ({}).gdr", title, m.levelInfo.id, kind, n);
     auto res = file::writeBinary(macroDir() / name, m.exportData(false));
     toast(res ? "Saved " + name : "Save failed");
 }
@@ -217,6 +242,7 @@ class MozPopup : public Popup<> {
     CCMenu* m_menu = nullptr;
     int m_tab = 0;
     int m_fileP = 0;
+    int m_kind = 0; // saved list: 0 full, 1 p1, 2 p2
 
 public:
     static MozPopup* create() {
@@ -244,7 +270,7 @@ protected:
 #endif
 
     bool build() {
-        this->setTitle("MOZ Unit", "bigFont.fnt", .6f);
+        this->setTitle("MOZ Unit", "bigFont.fnt", .65f);
         m_title->setColor(YELLOW);
         m_bgSprite->setVisible(false);
 
@@ -258,9 +284,21 @@ protected:
     }
 
     static void line(CCNode* parent, CCPoint pos, float width) {
-        auto l = CCLayerColor::create({255, 205, 40, 150}, width, 1.f);
+        auto l = CCLayerColor::create({255, 190, 40, 170}, width, 1.f);
         l->setPosition(pos);
         parent->addChild(l, 1);
+    }
+
+    // small "i" button that explains a feature
+    void info(float x, float y, const char* title, const char* text) {
+        auto spr = CCSprite::createWithSpriteFrameName("GJ_infoIcon_001.png");
+        if (!spr) return;
+        spr->setScale(.45f);
+        auto item = CCMenuItemExt::createSpriteExtra(spr, [title, text](CCMenuItemSpriteExtra*) {
+            createQuickPopup(title, text, "Close", nullptr, [](FLAlertLayer*, bool) {});
+        });
+        item->setPosition(at(x, y));
+        m_menu->addChild(item);
     }
 
     void card(float x, float y, float w, float h) {
@@ -307,18 +345,19 @@ protected:
         m_page->addChild(m_menu, 1);
 
         // tab bar
-        const char* tabs[] = {"Macro", "Players", "Saved", "Tools"};
-        for (int i = 0; i < 4; i++) {
+        const char* tabs[] = {"Macro", "Players", "Saved", "Super", "Tools"};
+        for (int i = 0; i < 5; i++) {
             bool on = m_tab == i;
-            button(tabs[i], 54.f + i * 84.f, 184.f, 78.f, [this, i] {
+            button(tabs[i], 46.f + i * 67.f, 184.f, 63.f, [this, i] {
                 m_tab = i;
                 refresh();
-            }, on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : ccColor3B{255, 255, 255});
+            }, on ? YELLOW : EDGE, on ? YELLOW : ccColor3B{105, 78, 22}, on ? DARK : ccColor3B{255, 236, 170});
         }
 
         if (m_tab == 0) macroTab();
         else if (m_tab == 1) playersTab();
         else if (m_tab == 2) savedTab();
+        else if (m_tab == 3) superTab();
         else toolsTab();
     }
 
@@ -327,6 +366,9 @@ protected:
             float x = s == 0 ? 95.f : 265.f;
             card(x, 101.f, 162.f, 124.f);
             label(s ? "PLAYER 2" : "PLAYER 1", x, 150.f, .42f, YELLOW, 140.f);
+            info(x + 68.f, 150.f, s ? "Player 2" : "Player 1",
+                "<cy>Record</c>: restarts and records this player's clicks.\n"
+                "<cy>Play</c>: replays them.\n<cy>Save</c>: writes a .gdr file.");
             label(fmt::format("{} inputs", g.slot[s].size()), x, 134.f, .28f, GREY, 140.f);
             button("Record", x, 112.f, 136.f, [this, s] {
                 if (startRecord(s)) close();
@@ -338,6 +380,9 @@ protected:
                 saveMacro(s == 0, s == 1, s ? "P2" : "P1");
             });
         }
+        info(348.f, 22.f, "Bottom buttons",
+            "<cy>Play Both</c>: replays P1 and P2 together.\n<cy>Merge+Save</c>: saves one full bot.\n"
+            "<cy>Stop</c>: turns the bot off.\n<cy>Speed</c>: game and music speed.");
         button("Play Both", 53.f, 22.f, 80.f, [this] {
             if (startPlay(true, true)) close();
         }, YELLOW);
@@ -364,6 +409,11 @@ protected:
                 refresh();
             }, YELLOW);
         }
+        info(245.f, 152.f, "Playback offset", "Shifts every replayed click by some frames. Use it if the bot clicks early or late. Position fix is off while it is not 0.");
+        info(168.f, 100.f, "Auto Save", "Saves your recording when you finish the level.");
+        info(338.f, 100.f, "Position Fix", "Puts the player back on the recorded position at every click so the replay does not drift.");
+        info(168.f, 52.f, "HUD Label", "Shows REC or PLAY in the top left corner.");
+        info(338.f, 52.f, "Hide Other", "2-player levels: the player the bot is not using is hidden and cannot die.");
         toggle("Auto Save", "autosave", 95.f, 88.f);
         toggle("Position Fix", "posfix", 265.f, 88.f);
         toggle("HUD Label", "hud", 95.f, 40.f);
@@ -371,8 +421,34 @@ protected:
     }
 
     // setting card with its name on the left and an ON / OFF switch on the right
-    void toggle(const char* name, const char* key, float x, float y) {
-        bool on = Mod::get()->getSavedValue<bool>(key, true);
+    void superTab() {
+        struct Tool { const char* name; const char* key; const char* help; };
+        static const Tool tools[] = {
+            {"Swift Click", "swift", "Every press is released on the same frame. Makes swift clicks easy."},
+            {"Auto Clicker", "clicker", "Clicks by itself at a fixed frame interval. Set the interval below. Recorded like real clicks."},
+            {"Wave Gravity Lock", "wavelock", "While you are the wave, gravity portals, pads and orbs cannot flip gravity. Keep it on when replaying."},
+            {"Frame Advance", "frameadv", "The level is frozen. Tap STEP on the left to move one frame. Hold your click while stepping."},
+            {"Noclip", "noclip-all", "You cannot die. The HUD counts ignored hits so you can find the hard spots."},
+        };
+        for (int i = 0; i < 5; i++) {
+            float x = i % 2 ? 265.f : 95.f;
+            float y = 147.f - (i / 2) * 42.f;
+            toggle(tools[i].name, tools[i].key, x, y, false);
+            info(x - 72.f, y + 14.f, tools[i].name, tools[i].help);
+        }
+        card(265.f, 63.f, 162.f, 38.f);
+        label(fmt::format("Every {}f", clickInterval()), 265.f, 63.f, .3f, {255, 255, 255}, 70.f);
+        for (int d : {-1, 1}) {
+            button(d < 0 ? "-" : "+", 265.f + d * 58.f, 63.f, 30.f, [this, d] {
+                Mod::get()->setSavedValue<int>("cps-frames", std::clamp(clickInterval() + d * 2, 2, 120));
+                refresh();
+            }, YELLOW);
+        }
+        label("Using any tool = progress is not saved", 180.f, 18.f, .28f, GREY);
+    }
+
+    void toggle(const char* name, const char* key, float x, float y, bool def = true) {
+        bool on = Mod::get()->getSavedValue<bool>(key, def);
         card(x, y, 162.f, 38.f);
         label(name, x - 24.f, y, .34f, {255, 255, 255}, 98.f);
         std::string k = key;
@@ -410,8 +486,26 @@ protected:
         std::error_code ec;
         for (auto const& e : std::filesystem::directory_iterator(macroDir(), ec))
             if (e.path().extension() == ".gdr") files.push_back(e.path());
+        const char* kinds[] = {"Full Bot", "P1 Bot", "P2 Bot"};
+        for (int k = 0; k < 3; k++) {
+            bool on = m_kind == k;
+            button(kinds[k], 80.f + k * 100.f, 157.f, 92.f, [this, k] {
+                m_kind = k;
+                m_fileP = 0;
+                refresh();
+            }, YELLOW, on ? YELLOW : BUTTON, on ? DARK : ccColor3B{255, 255, 255});
+        }
+        std::erase_if(files, [this](std::filesystem::path const& path) {
+            auto stem = utils::string::pathToString(path.stem());
+            auto has = [&stem](const char* a, const char* b) {
+                return stem.find(a) != std::string::npos || stem.find(b) != std::string::npos;
+            };
+            // new names end in "] P1", old ones look like "id_P1_time"
+            int kind = has("] P1", "_P1") ? 1 : has("] P2", "_P2") ? 2 : 0;
+            return kind != m_kind;
+        });
         if (files.empty()) {
-            label("No saved macros", 180.f, 90.f, .5f, GREY);
+            label("No saved macros here", 180.f, 90.f, .45f, GREY);
             return;
         }
 
@@ -419,12 +513,12 @@ protected:
             std::error_code e1, e2;
             return std::filesystem::last_write_time(a, e1) > std::filesystem::last_write_time(b, e2);
         });
-        int pages = (static_cast<int>(files.size()) + 4) / 5;
+        int pages = (static_cast<int>(files.size()) + 3) / 4;
         m_fileP = std::clamp(m_fileP, 0, pages - 1);
-        for (int row = 0; row < 5; row++) {
-            size_t i = m_fileP * 5 + row;
+        for (int row = 0; row < 4; row++) {
+            size_t i = m_fileP * 4 + row;
             if (i >= files.size()) break;
-            float y = 153.f - row * 26.f;
+            float y = 128.f - row * 27.f;
             auto path = files[i];
             card(180.f, y, 336.f, 24.f);
             auto name = CCLabelBMFont::create(utils::string::pathToString(path.stem()).c_str(), "chatFont.fnt");
@@ -476,6 +570,13 @@ static void addMozButton(CCNode* layer, char const* menuID) {
         size = first->getScaledContentSize().height;
     auto spr = CCSprite::create("moz.png"_spr);
     if (!spr) return;
+    // GD's creator hammer on the orange badge of the banana
+    if (auto hammer = CCSprite::createWithSpriteFrameName("GJ_hammerIcon_001.png")) {
+        auto area = spr->getContentSize();
+        hammer->setScale(area.height * .22f / hammer->getContentSize().height);
+        hammer->setPosition({area.width * .3125f, area.height * .225f});
+        spr->addChild(hammer);
+    }
     spr->setScale(size / spr->getContentSize().height);
     auto btn = CCMenuItemExt::createSpriteExtra(spr, [](CCMenuItemSpriteExtra*) { openMoz(); });
     btn->setID("moz-button"_spr);
@@ -521,10 +622,32 @@ class $modify(MenuLayer) {
     }
 };
 
+class $modify(PlayerObject) {
+    void flipGravity(bool flip, bool noEffects) {
+        auto pl = PlayLayer::get();
+        if (pl && m_isDart && opt("wavelock") && (this == pl->m_player1 || this == pl->m_player2)) return;
+        PlayerObject::flipGravity(flip, noEffects);
+    }
+};
+
 class $modify(CCScheduler) {
     void update(float dt) {
         auto pl = PlayLayer::get();
-        CCScheduler::update(pl && !pl->m_isPaused ? dt * g.speed : dt);
+        bool running = pl && !pl->m_isPaused;
+        // music follows the speed; only touched when it has to change
+        static float applied = 1.f;
+        float want = running ? g.speed : 1.f;
+        if (want != applied) {
+            if (auto audio = FMODAudioEngine::sharedEngine()) {
+                FMOD::ChannelGroup* master = nullptr;
+                if (audio->m_system && audio->m_system->getMasterChannelGroup(&master) == FMOD_OK && master) {
+                    master->setPitch(want);
+                    applied = want;
+                }
+            }
+        }
+        // at 1x leave dt alone so external speedhacks keep working
+        CCScheduler::update(running && g.speed != 1.f ? dt * g.speed : dt);
     }
 };
 
@@ -552,6 +675,7 @@ class $modify(GJBaseGameLayer) {
             g.slot[slot].push_back(in);
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
+        if (down && opt("swift")) this->handleButton(false, button, isPlayer1);
     }
 
     void playDue() {
@@ -573,13 +697,35 @@ class $modify(GJBaseGameLayer) {
         }
     }
 
+    void autoClick() {
+        auto pl = PlayLayer::get();
+        if (!opt("clicker") || !pl || static_cast<GJBaseGameLayer*>(pl) != this) return;
+        if (g.mode == Mode::Play || m_player1->m_isDead) return;
+        int every = clickInterval();
+        int step = curFrame(this) % every;
+        if (step == 0) this->handleButton(true, 1, true);
+        else if (step == every / 2 && !opt("swift")) this->handleButton(false, 1, true);
+    }
+
+    void update(float dt) {
+        auto pl = PlayLayer::get();
+        if (pl && static_cast<GJBaseGameLayer*>(pl) == this && opt("frameadv")) {
+            if (!g.stepOnce) return;
+            g.stepOnce = false;
+            dt = 1.01f / 240.f;
+        }
+        GJBaseGameLayer::update(dt);
+    }
+
 #if GEODE_COMP_GD_VERSION >= 22081
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+        this->autoClick();
         this->playDue();
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
     }
 #else
     void processCommands(float dt) {
+        this->autoClick();
         this->playDue();
         GJBaseGameLayer::processCommands(dt);
     }
@@ -592,6 +738,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         CCLabelBMFont* hud = nullptr;
         bool noclipped = false; // this attempt used noclip: don't save progress
         int hidden = -1;        // player slot currently hidden
+        CCMenu* step = nullptr;
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
@@ -615,6 +762,17 @@ class $modify(MozPlayLayer, PlayLayer) {
         m_uiLayer->addChild(hud, 100);
         m_fields->hud = hud;
         this->schedule(schedule_selector(MozPlayLayer::updateHud), .1f);
+
+        auto menu = CCMenu::create();
+        menu->setPosition({0.f, 0.f});
+        auto spr = ButtonSprite::create("STEP", "bigFont.fnt", "GJ_button_02.png", .8f);
+        spr->setScale(.7f);
+        auto item = CCMenuItemExt::createSpriteExtra(spr, [](CCMenuItemSpriteExtra*) { g.stepOnce = true; });
+        item->setPosition({40.f, CCDirector::get()->getWinSize().height * .65f});
+        menu->addChild(item);
+        menu->setVisible(opt("frameadv"));
+        m_uiLayer->addChild(menu, 100);
+        m_fields->step = menu;
         return true;
     }
 
@@ -623,7 +781,10 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (!Mod::get()->getSavedValue<bool>("hud", true)) {}
         else if (g.mode == Mode::Record) text = fmt::format("REC P{}", g.recSlot + 1);
         else if (g.mode == Mode::Play) text = "PLAY";
+        if (opt("noclip-all") && Mod::get()->getSavedValue<bool>("hud", true))
+            text += fmt::format("  NOCLIP hits: {}", g.deaths);
         if (m_fields->hud) m_fields->hud->setString(text.c_str());
+        if (m_fields->step) m_fields->step->setVisible(opt("frameadv"));
     }
 
     CheckpointObject* createCheckpoint() {
@@ -635,6 +796,7 @@ class $modify(MozPlayLayer, PlayLayer) {
 
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
+        if (toolsActive()) m_fields->noclipped = true;
         int slot = unusedSlot(this);
         int old = m_fields->hidden;
         if (old >= 0 && old != slot) {
@@ -656,8 +818,17 @@ class $modify(MozPlayLayer, PlayLayer) {
             m_fields->noclipped = true;
             return;
         }
+        if (opt("noclip-all") && object != m_anticheatSpike) {
+            // count new hits, not every frame spent inside a hazard
+            static int lastHit = -100;
+            int now = curFrame(this);
+            if (now - lastHit > 1 || now < lastHit) g.deaths++;
+            lastHit = now;
+            m_fields->noclipped = true;
+            return;
+        }
         bool test = m_isTestMode;
-        if (m_fields->noclipped) m_isTestMode = true;
+        if (m_fields->noclipped || toolsActive()) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
         m_isTestMode = test;
     }
@@ -666,6 +837,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         // checkpoints of a noclipped run stay marked until a restart from zero
         if (!m_checkpointArray || m_checkpointArray->count() == 0) m_fields->noclipped = false;
         g.resetting = true;
+        g.deaths = 0;
         PlayLayer::resetLevel();
         g.resetting = false;
 
@@ -723,7 +895,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         }
         g.mode = Mode::Idle;
         bool test = m_isTestMode;
-        if (m_fields->noclipped) m_isTestMode = true;
+        if (m_fields->noclipped || toolsActive()) m_isTestMode = true;
         PlayLayer::levelComplete();
         m_isTestMode = test;
     }
