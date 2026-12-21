@@ -367,7 +367,7 @@ protected:
         toggle("Auto Save", "autosave", 95.f, 88.f);
         toggle("Position Fix", "posfix", 265.f, 88.f);
         toggle("HUD Label", "hud", 95.f, 40.f);
-        toggle("Noclip Other", "noclip", 265.f, 40.f);
+        toggle("Hide Other", "noclip", 265.f, 40.f);
     }
 
     // setting card with its name on the left and an ON / OFF switch on the right
@@ -483,6 +483,28 @@ static void addMozButton(CCNode* layer, char const* menuID) {
     if (!own) menu->updateLayout();
 }
 
+// the slot the bot is not using in a 2-player level (-1 = none)
+static int unusedSlot(GJBaseGameLayer* l) {
+    if (g.mode == Mode::Idle || !l->m_levelSettings->m_twoPlayerMode) return -1;
+    if (!Mod::get()->getSavedValue<bool>("noclip", true)) return -1;
+    if (g.mode == Mode::Record) return 1 - g.recSlot;
+    if (g.playSlot[0] != g.playSlot[1]) return g.playSlot[0] ? 1 : 0;
+    return -1;
+}
+
+// trails and particles are separate nodes, so they are hidden one by one
+static void showPlayer(PlayerObject* p, bool show) {
+    CCNode* nodes[] = {
+        p, p->m_regularTrail, p->m_shipStreak, p->m_waveTrail, p->m_ghostTrail,
+        p->m_playerGroundParticles, p->m_trailingParticles, p->m_shipClickParticles,
+        p->m_vehicleGroundParticles, p->m_ufoClickParticles, p->m_robotBurstParticles,
+        p->m_dashParticles, p->m_swingBurstParticles1, p->m_swingBurstParticles2,
+        p->m_landParticles0, p->m_landParticles1
+    };
+    for (auto node : nodes)
+        if (node) node->setVisible(show);
+}
+
 // ================= hooks =================
 class $modify(PauseLayer) {
     void customSetup() {
@@ -569,6 +591,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         std::unordered_map<CheckpointObject*, std::pair<double, double>> vel;
         CCLabelBMFont* hud = nullptr;
         bool noclipped = false; // this attempt used noclip: don't save progress
+        int hidden = -1;        // player slot currently hidden
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
@@ -610,12 +633,26 @@ class $modify(MozPlayLayer, PlayLayer) {
         return cp;
     }
 
-    // while recording one player of a 2-player level, the other one can't die
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        int slot = unusedSlot(this);
+        int old = m_fields->hidden;
+        if (old >= 0 && old != slot) {
+            // player 2 only exists on screen during dual mode
+            if (auto p = old ? m_player2 : m_player1)
+                showPlayer(p, old == 0 || m_gameState.m_isDualMode);
+        }
+        if (slot >= 0) {
+            if (auto p = slot ? m_player2 : m_player1) showPlayer(p, false);
+        }
+        m_fields->hidden = slot;
+    }
+
+    // the unused player can't die either
     void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (g.mode == Mode::Record && object != m_anticheatSpike &&
-            m_levelSettings->m_twoPlayerMode &&
-            player == (g.recSlot == 0 ? m_player2 : m_player1) &&
-            Mod::get()->getSavedValue<bool>("noclip", true)) {
+        int slot = unusedSlot(this);
+        if (slot >= 0 && object != m_anticheatSpike &&
+            player == (slot ? m_player2 : m_player1)) {
             m_fields->noclipped = true;
             return;
         }
