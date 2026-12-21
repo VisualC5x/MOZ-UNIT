@@ -56,6 +56,7 @@ struct Bot {
     int levelID = -1;
     float speed = 1.f;
     bool loaded = false;
+    std::string levelName;
 } g;
 
 // separate sizing for mobile (bigger touch targets) and PC (compact)
@@ -101,10 +102,13 @@ static void saveMacro(bool a, bool b, std::string const& tag) {
     m.inputs = merged(a, b);
     if (m.inputs.empty()) return toast("Nothing to save");
     m.gameVersion = GEODE_COMP_GD_VERSION / 10000.f;
-    m.duration = m.inputs.back().frame / 240.f;
+    m.duration = m.inputs.back().frame / m.framerate;
     m.levelInfo.id = g.levelID < 0 ? 0 : g.levelID;
-    m.levelInfo.name = "level";
+    m.levelInfo.name = g.levelName.empty() ? "level" : g.levelName;
     auto name = fmt::format("{}_{}_{}.gdr", m.levelInfo.id, tag, static_cast<long long>(std::time(nullptr)));
+    std::error_code ec;
+    for (int n = 2; std::filesystem::exists(macroDir() / name, ec); n++)
+        name = fmt::format("{}_{}_{}_{}.gdr", m.levelInfo.id, tag, static_cast<long long>(std::time(nullptr)), n);
     auto res = file::writeBinary(macroDir() / name, m.exportData(false));
     toast(res ? "Saved " + name : "Save failed");
 }
@@ -117,7 +121,15 @@ static void loadMacro(std::filesystem::path const& path) {
         auto m = MozMacro::importData(bytes);
         g.slot[0].clear();
         g.slot[1].clear();
-        for (auto& in : m.inputs) g.slot[in.player2 ? 1 : 0].push_back(in);
+        double scale = m.framerate > 0.f ? 240.0 / m.framerate : 1.0;
+        std::stable_sort(m.inputs.begin(), m.inputs.end(), byFrame);
+        for (auto& in : m.inputs) {
+            if (in.button < 1 || in.button > 3) continue;
+            in.frame = static_cast<uint32_t>(in.frame * scale + .5);
+            g.slot[in.player2 ? 1 : 0].push_back(in);
+        }
+        g.playSlot[0] = g.playSlot[1] = false;
+        g.levelName = m.levelInfo.name;
         g.levelID = m.levelInfo.id;
         g.loaded = true;
         g.mode = Mode::Idle;
@@ -345,6 +357,7 @@ protected:
                     in.fix = false; // positions belong to the other player
                 }
             g.mode = Mode::Idle;
+            g.playSlot[0] = g.playSlot[1] = false;
             refresh();
         });
     }
@@ -356,7 +369,10 @@ protected:
             if (e.path().extension() == ".gdr") files.push_back(e.path());
         if (files.empty()) return label("No saved macros", at(255.f, 122.f), .6f);
 
-        std::sort(files.begin(), files.end(), std::greater<>());
+        std::sort(files.begin(), files.end(), [](auto const& a, auto const& b) {
+            std::error_code e1, e2;
+            return std::filesystem::last_write_time(a, e1) > std::filesystem::last_write_time(b, e2);
+        });
         int pages = (static_cast<int>(files.size()) + 4) / 5;
         m_fileP = std::clamp(m_fileP, 0, pages - 1);
         for (int row = 0; row < 5; row++) {
@@ -438,7 +454,8 @@ class $modify(MenuLayer) {
 
 class $modify(CCScheduler) {
     void update(float dt) {
-        CCScheduler::update(PlayLayer::get() ? dt * g.speed : dt);
+        auto pl = PlayLayer::get();
+        CCScheduler::update(pl && !pl->m_isPaused ? dt * g.speed : dt);
     }
 };
 
@@ -476,9 +493,9 @@ class $modify(GJBaseGameLayer) {
         while (g.next < g.queue.size() && static_cast<int>(g.queue[g.next].frame) + offset <= frame) {
             auto const& in = g.queue[g.next++];
             auto p = in.player2 ? m_player2 : m_player1;
-            if (in.fix && p && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
-                p->m_position = {in.x, in.y};
-                p->setPosition({in.x, in.y});
+            if (in.fix && p && offset == 0 && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
+                p->m_position = CCPoint{in.x, in.y};
+                p->setPosition(CCPoint{in.x, in.y});
                 p->m_yVelocity = in.vel;
             }
             g.injecting = true;
@@ -514,6 +531,7 @@ class $modify(MozPlayLayer, PlayLayer) {
             g.slot[1].clear();
         }
         g.levelID = id;
+        g.levelName = std::string(level->m_levelName);
         g.loaded = false;
         g.mode = Mode::Idle;
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
@@ -569,6 +587,16 @@ class $modify(MozPlayLayer, PlayLayer) {
             for (auto const& in : s) held[in.button] = in.down;
             for (auto [button, down] : held)
                 if (down) s.emplace_back(frame, button, g.recSlot == 1, false);
+        }
+        if (g.mode == Mode::Record) {
+            // record buttons the game still holds after the respawn
+            auto p = g.recSlot ? m_player2 : m_player1;
+            if (frame > 0 && p) {
+                for (int button = 1; button <= 3; button++) {
+                    if (p->m_holdingButtons[button])
+                        g.slot[g.recSlot].emplace_back(frame, button, g.recSlot == 1, true);
+                }
+            }
         }
         g.queue = merged(g.playSlot[0], g.playSlot[1]);
         g.next = 0;

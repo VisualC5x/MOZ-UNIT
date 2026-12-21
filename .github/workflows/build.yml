@@ -24,7 +24,11 @@ jobs:
         id: build
         with:
           sdk: given
+          # pin bindings to match each SDK version (latest main breaks old SDKs)
+          bindings-ref: ${{ matrix.gd == '2074' && '262722335fa38846bd3df71ea6cad2d615534b6e' || '7431f0cf02fac40e6fa04faf30a7e248a6fee60d' }}
           target: ${{ matrix.target }}
+          # build Codegen from the pinned bindings instead of downloading the latest one
+          configure-args: -DSKIP_BUILDING_CODEGEN=OFF
       - uses: actions/upload-artifact@v4
         with:
           name: part-${{ matrix.gd }}-${{ matrix.target }}
