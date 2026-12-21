@@ -61,12 +61,42 @@ struct Bot {
 
 // separate sizing for mobile (bigger touch targets) and PC (compact)
 #ifdef GEODE_IS_MOBILE
-constexpr float UI_W = 450.f, UI_H = 290.f;
+constexpr float UI_W = 400.f, UI_H = 255.f;
 #else
-constexpr float UI_W = 400.f, UI_H = 260.f;
+constexpr float UI_W = 360.f, UI_H = 230.f;
 #endif
-constexpr float KX = UI_W / 420.f, KY = UI_H / 270.f;
+constexpr float KX = UI_W / 360.f, KY = UI_H / 230.f;
 static CCPoint at(float x, float y) { return {x * KX, y * KY}; }
+
+// ================= theme =================
+constexpr ccColor3B YELLOW{255, 205, 40};
+constexpr ccColor3B DARK{16, 16, 20};
+constexpr ccColor3B PANEL{27, 27, 34};
+constexpr ccColor3B BUTTON{42, 42, 52};
+constexpr ccColor3B RED{255, 80, 80};
+constexpr ccColor3B GREY{135, 135, 150};
+constexpr ccColor3B EDGE{78, 72, 48};
+
+// rounded box with small corners
+static CCScale9Sprite* box(CCSize size, ccColor3B color, CCPoint pos) {
+    auto b = CCScale9Sprite::create("square02b_001.png");
+    b->setContentSize({size.width * 4.f, size.height * 4.f});
+    b->setScale(.25f);
+    b->setColor(color);
+    b->setPosition(pos);
+    return b;
+}
+
+// rounded box with a colored outline
+static CCNode* frame(CCSize size, ccColor3B edge, ccColor3B fill, float border = 1.2f) {
+    auto node = CCNode::create();
+    node->setContentSize(size);
+    node->setAnchorPoint({.5f, .5f});
+    CCPoint mid{size.width / 2, size.height / 2};
+    node->addChild(box(size, edge, mid));
+    node->addChild(box({size.width - border * 2, size.height - border * 2}, fill, mid));
+    return node;
+}
 
 static int frameOffset() {
     return Mod::get()->getSavedValue<int>("offset", 0);
@@ -141,12 +171,16 @@ static void loadMacro(std::filesystem::path const& path) {
 
 // ================= game control =================
 static void restartLevel() {
-    auto pl = PlayLayer::get();
-    if (!pl) return;
-    if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0)) {
-        pause->onResume(nullptr);
-    }
-    pl->resetLevelFromStart();
+    // runs next frame, after the popup is fully closed, so its touch lock
+    // is gone before the pause layer is removed
+    queueInMainThread([] {
+        auto pl = PlayLayer::get();
+        if (!pl) return;
+        if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0)) {
+            pause->onResume(nullptr);
+        }
+        pl->resetLevelFromStart();
+    });
 }
 
 static bool startRecord(int slot) {
@@ -210,57 +244,53 @@ protected:
 #endif
 
     bool build() {
-        m_bgSprite->setColor({255, 185, 0});
-        this->setTitle("MOZ Unit");
+        this->setTitle("MOZ Unit", "bigFont.fnt", .6f);
+        m_title->setColor(YELLOW);
+        m_bgSprite->setVisible(false);
 
-        auto panel = CCScale9Sprite::create("square02b_001.png");
-        panel->setColor({60, 40, 0});
-        panel->setOpacity(190);
-        panel->setContentSize({300.f * KX, 215.f * KY});
-        panel->setPosition(at(255.f, 122.f));
-        m_mainLayer->addChild(panel);
+        auto bg = frame({UI_W, UI_H}, YELLOW, DARK, 1.5f);
+        bg->setPosition({UI_W / 2, UI_H / 2});
+        m_mainLayer->addChild(bg, -2);
 
+        line(m_mainLayer, at(12.f, 170.f), 336.f * KX);
         rebuild(0.f);
         return true;
     }
 
-    void button(CCMenu* menu, const char* text, CCPoint pos, float scale,
-                std::function<void()> fn, const char* bg = "GJ_button_01.png") {
-        auto spr = ButtonSprite::create(text, "goldFont.fnt", bg, .8f);
-        spr->setScale(scale);
-        auto item = CCMenuItemExt::createSpriteExtra(spr, [fn](CCMenuItemSpriteExtra*) { fn(); });
-        item->setPosition(pos);
-        menu->addChild(item);
+    static void line(CCNode* parent, CCPoint pos, float width) {
+        auto l = CCLayerColor::create({255, 205, 40, 150}, width, 1.f);
+        l->setPosition(pos);
+        parent->addChild(l, 1);
     }
 
-    // flat Mega Hack style sidebar tab
-    void tabButton(const char* text, CCPoint pos, bool active, int index) {
-        CCSize size{82.f * KX, 30.f * KY};
-        auto node = CCNode::create();
-        node->setContentSize(size);
-        auto back = CCScale9Sprite::create("square02b_001.png");
-        back->setContentSize({size.width * 2.f, size.height * 2.f});
-        back->setScale(.5f);
-        back->setPosition({size.width / 2, size.height / 2});
-        back->setColor(active ? ccColor3B{255, 240, 120} : ccColor3B{60, 40, 0});
-        node->addChild(back);
+    void card(float x, float y, float w, float h) {
+        auto c = frame({w * KX, h * KY}, EDGE, PANEL, 1.f);
+        c->setPosition(at(x, y));
+        m_page->addChild(c, -1);
+    }
+
+    void button(const char* text, float x, float y, float w, std::function<void()> fn,
+                ccColor3B edge = EDGE, ccColor3B fill = BUTTON, ccColor3B textColor = {255, 255, 255}) {
+        CCSize size{w * KX, 21.f * KY};
+        auto node = frame(size, edge, fill, 1.f);
         auto l = CCLabelBMFont::create(text, "bigFont.fnt");
         l->setPosition({size.width / 2, size.height / 2 + 1.f});
-        l->limitLabelWidth(size.width - 10.f, .45f, .1f);
+        l->limitLabelWidth(size.width - 10.f, .4f, .1f);
+        l->setColor(textColor);
         node->addChild(l);
-        auto item = CCMenuItemExt::createSpriteExtra(node, [this, index](CCMenuItemSpriteExtra*) {
-            m_tab = index;
-            refresh();
-        });
-        item->setPosition(pos);
+        auto item = CCMenuItemExt::createSpriteExtra(node, [fn](CCMenuItemSpriteExtra*) { fn(); });
+        item->setPosition(at(x, y));
         m_menu->addChild(item);
     }
 
-    void label(std::string const& text, CCPoint pos, float scale = .45f) {
+    CCLabelBMFont* label(std::string const& text, float x, float y, float scale = .4f,
+                         ccColor3B color = {255, 255, 255}, float maxW = 320.f) {
         auto l = CCLabelBMFont::create(text.c_str(), "bigFont.fnt");
-        l->setPosition(pos);
-        l->limitLabelWidth(280.f, scale, .1f);
+        l->setPosition(at(x, y));
+        l->limitLabelWidth(maxW * KX, scale, .1f);
+        l->setColor(color);
         m_page->addChild(l);
+        return l;
     }
 
     // rebuild on the next frame so a button never deletes itself while clicked
@@ -274,82 +304,95 @@ protected:
         m_mainLayer->addChild(m_page, 5);
         m_menu = CCMenu::create();
         m_menu->setPosition({0.f, 0.f});
-        m_page->addChild(m_menu);
+        m_page->addChild(m_menu, 1);
 
-        const char* tabs[] = {"Macro", "Players", "Saved", "Tools", "Soon"};
-        for (int i = 0; i < 5; i++)
-            tabButton(tabs[i], at(52.f, 205.f - i * 40.f), m_tab == i, i);
+        // tab bar
+        const char* tabs[] = {"Macro", "Players", "Saved", "Tools"};
+        for (int i = 0; i < 4; i++) {
+            bool on = m_tab == i;
+            button(tabs[i], 54.f + i * 84.f, 184.f, 78.f, [this, i] {
+                m_tab = i;
+                refresh();
+            }, on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : ccColor3B{255, 255, 255});
+        }
 
         if (m_tab == 0) macroTab();
         else if (m_tab == 1) playersTab();
         else if (m_tab == 2) savedTab();
-        else if (m_tab == 3) toolsTab();
-        else label("Coming Soon", at(255.f, 122.f), .8f);
+        else toolsTab();
     }
 
     void macroTab() {
-        label(fmt::format("P1: {} inputs   P2: {} inputs", g.slot[0].size(), g.slot[1].size()), at(255.f, 210.f));
         for (int s = 0; s < 2; s++) {
-            float x = s == 0 ? 180.f : 330.f;
-            button(m_menu, s ? "Record P2" : "Record P1", at(x, 175.f), .7f, [this, s] {
+            float x = s == 0 ? 95.f : 265.f;
+            card(x, 101.f, 162.f, 124.f);
+            label(s ? "PLAYER 2" : "PLAYER 1", x, 150.f, .42f, YELLOW, 140.f);
+            label(fmt::format("{} inputs", g.slot[s].size()), x, 134.f, .28f, GREY, 140.f);
+            button("Record", x, 112.f, 136.f, [this, s] {
                 if (startRecord(s)) close();
-            }, "GJ_button_06.png");
-            button(m_menu, s ? "Play P2" : "Play P1", at(x, 138.f), .7f, [this, s] {
+            }, RED);
+            button("Play", x, 86.f, 136.f, [this, s] {
                 if (startPlay(s == 0, s == 1)) close();
-            });
-            button(m_menu, s ? "Save P2" : "Save P1", at(x, 101.f), .7f, [s] {
+            }, YELLOW);
+            button("Save", x, 60.f, 136.f, [s] {
                 saveMacro(s == 0, s == 1, s ? "P2" : "P1");
             });
         }
-        button(m_menu, "Play Both", at(180.f, 62.f), .65f, [this] {
+        button("Play Both", 53.f, 22.f, 80.f, [this] {
             if (startPlay(true, true)) close();
-        });
-        button(m_menu, "Merge + Save", at(330.f, 62.f), .65f, [] {
+        }, YELLOW);
+        button("Merge+Save", 138.f, 22.f, 80.f, [] {
             if (g.slot[0].empty() || g.slot[1].empty()) return toast("Record P1 and P2 first");
             saveMacro(true, true, "FINAL");
         });
-        button(m_menu, "Stop", at(205.f, 30.f), .55f, [] {
+        button("Stop", 223.f, 22.f, 80.f, [] {
             g.mode = Mode::Idle;
             toast("Stopped");
-        }, "GJ_button_06.png");
-        button(m_menu, fmt::format("Speed x{}", g.speed).c_str(), at(315.f, 30.f), .55f, [this] {
+        }, RED);
+        button(fmt::format("Speed x{}", g.speed).c_str(), 308.f, 22.f, 80.f, [this] {
             g.speed = g.speed >= 2.f ? .25f : g.speed * 2.f;
             refresh();
         });
     }
 
     void toolsTab() {
-        label(fmt::format("Playback offset: {}", frameOffset()), at(255.f, 200.f));
+        card(180.f, 138.f, 336.f, 46.f);
+        label(fmt::format("Playback offset: {}", frameOffset()), 180.f, 138.f, .38f, {255, 255, 255}, 190.f);
         for (int d : {-1, 1}) {
-            button(m_menu, d < 0 ? "-1" : "+1", at(255.f + d * 50.f, 170.f), .7f, [this, d] {
+            button(d < 0 ? "-1" : "+1", 180.f + d * 135.f, 138.f, 44.f, [this, d] {
                 Mod::get()->setSavedValue<int>("offset", std::clamp(frameOffset() + d, -10, 10));
                 refresh();
-            });
+            }, YELLOW);
         }
-        toggle("Auto Save", "autosave", 125.f);
-        toggle("Position Fix", "posfix", 90.f);
-        toggle("HUD Label", "hud", 55.f);
+        toggle("Auto Save", "autosave", 95.f, 88.f);
+        toggle("Position Fix", "posfix", 265.f, 88.f);
+        toggle("HUD Label", "hud", 95.f, 40.f);
+        toggle("Noclip Other", "noclip", 265.f, 40.f);
     }
 
-    void toggle(const char* name, const char* key, float y) {
+    // setting card with its name on the left and an ON / OFF switch on the right
+    void toggle(const char* name, const char* key, float x, float y) {
         bool on = Mod::get()->getSavedValue<bool>(key, true);
-        auto text = fmt::format("{}: {}", name, on ? "ON" : "OFF");
+        card(x, y, 162.f, 38.f);
+        label(name, x - 24.f, y, .34f, {255, 255, 255}, 98.f);
         std::string k = key;
-        button(m_menu, text.c_str(), at(255.f, y), .65f, [this, k, on] {
+        button(on ? "ON" : "OFF", x + 53.f, y, 44.f, [this, k, on] {
             Mod::get()->setSavedValue<bool>(k, !on);
             refresh();
-        }, on ? "GJ_button_01.png" : "GJ_button_06.png");
+        }, on ? YELLOW : GREY, on ? YELLOW : BUTTON, on ? DARK : GREY);
     }
 
     void playersTab() {
         bool two = PlayLayer::get() && PlayLayer::get()->m_levelSettings->m_twoPlayerMode;
-        label(two ? "2-Player level" : "Not in a 2-Player level", at(255.f, 205.f), .5f);
+        label(two ? "2-Player level" : "Not in a 2-Player level", 180.f, 148.f, .4f, two ? YELLOW : GREY);
         for (int s = 0; s < 2; s++) {
-            label(fmt::format("Slot {} = player {}: {}", s + 1, s + 1,
+            float y = 115.f - s * 36.f;
+            card(180.f, y, 336.f, 30.f);
+            label(fmt::format("Player {}: {}", s + 1,
                 g.slot[s].empty() ? "empty" : fmt::format("{} inputs", g.slot[s].size())),
-                at(255.f, 170.f - s * 30.f));
+                180.f, y, .38f);
         }
-        button(m_menu, "Swap P1 / P2", at(255.f, 90.f), .7f, [this] {
+        button("Swap P1 / P2", 180.f, 30.f, 160.f, [this] {
             std::swap(g.slot[0], g.slot[1]);
             for (int s = 0; s < 2; s++)
                 for (auto& in : g.slot[s]) {
@@ -359,7 +402,7 @@ protected:
             g.mode = Mode::Idle;
             g.playSlot[0] = g.playSlot[1] = false;
             refresh();
-        });
+        }, YELLOW);
     }
 
     void savedTab() {
@@ -367,7 +410,10 @@ protected:
         std::error_code ec;
         for (auto const& e : std::filesystem::directory_iterator(macroDir(), ec))
             if (e.path().extension() == ".gdr") files.push_back(e.path());
-        if (files.empty()) return label("No saved macros", at(255.f, 122.f), .6f);
+        if (files.empty()) {
+            label("No saved macros", 180.f, 90.f, .5f, GREY);
+            return;
+        }
 
         std::sort(files.begin(), files.end(), [](auto const& a, auto const& b) {
             std::error_code e1, e2;
@@ -378,19 +424,20 @@ protected:
         for (int row = 0; row < 5; row++) {
             size_t i = m_fileP * 5 + row;
             if (i >= files.size()) break;
-            float y = 195.f - row * 33.f;
+            float y = 153.f - row * 26.f;
             auto path = files[i];
+            card(180.f, y, 336.f, 24.f);
             auto name = CCLabelBMFont::create(utils::string::pathToString(path.stem()).c_str(), "chatFont.fnt");
             name->setAnchorPoint({0.f, .5f});
-            name->setPosition(at(112.f, y));
-            name->limitLabelWidth(170.f * KX, .7f, .1f);
+            name->setPosition(at(22.f, y));
+            name->limitLabelWidth(210.f * KX, .65f, .1f);
             m_page->addChild(name);
-            button(m_menu, "Load", at(320.f, y), .5f, [this, path] {
+            button("Load", 280.f, y, 52.f, [this, path] {
                 loadMacro(path);
                 m_tab = 0;
                 refresh();
-            });
-            button(m_menu, "X", at(378.f, y), .5f, [this, path] {
+            }, YELLOW);
+            button("X", 328.f, y, 28.f, [this, path] {
                 createQuickPopup("Delete", "Delete this macro?", "No", "Yes",
                     [self = Ref(this), path](FLAlertLayer*, bool yes) {
                         if (!yes) return;
@@ -398,11 +445,11 @@ protected:
                         std::filesystem::remove(path, err);
                         if (self->getParent()) self->refresh();
                     });
-            }, "GJ_button_06.png");
+            }, RED);
         }
-        label(fmt::format("{} / {}", m_fileP + 1, pages), at(255.f, 28.f), .4f);
+        label(fmt::format("{} / {}", m_fileP + 1, pages), 180.f, 20.f, .35f, GREY);
         for (int d : {-1, 1}) {
-            button(m_menu, d < 0 ? "<" : ">", at(255.f + d * 80.f, 28.f), .5f, [this, d] {
+            button(d < 0 ? "<" : ">", 180.f + d * 70.f, 20.f, 40.f, [this, d] {
                 m_fileP += d;
                 refresh();
             });
@@ -521,6 +568,7 @@ class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
         std::unordered_map<CheckpointObject*, std::pair<double, double>> vel;
         CCLabelBMFont* hud = nullptr;
+        bool noclipped = false; // this attempt used noclip: don't save progress
     };
 
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
@@ -562,7 +610,24 @@ class $modify(MozPlayLayer, PlayLayer) {
         return cp;
     }
 
+    // while recording one player of a 2-player level, the other one can't die
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        if (g.mode == Mode::Record && object != m_anticheatSpike &&
+            m_levelSettings->m_twoPlayerMode &&
+            player == (g.recSlot == 0 ? m_player2 : m_player1) &&
+            Mod::get()->getSavedValue<bool>("noclip", true)) {
+            m_fields->noclipped = true;
+            return;
+        }
+        bool test = m_isTestMode;
+        if (m_fields->noclipped) m_isTestMode = true;
+        PlayLayer::destroyPlayer(player, object);
+        m_isTestMode = test;
+    }
+
     void resetLevel() {
+        // checkpoints of a noclipped run stay marked until a restart from zero
+        if (!m_checkpointArray || m_checkpointArray->count() == 0) m_fields->noclipped = false;
         g.resetting = true;
         PlayLayer::resetLevel();
         g.resetting = false;
@@ -620,7 +685,10 @@ class $modify(MozPlayLayer, PlayLayer) {
                 saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
         }
         g.mode = Mode::Idle;
+        bool test = m_isTestMode;
+        if (m_fields->noclipped) m_isTestMode = true;
         PlayLayer::levelComplete();
+        m_isTestMode = test;
     }
 
     void onQuit() {

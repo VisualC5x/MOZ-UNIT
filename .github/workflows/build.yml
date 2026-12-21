@@ -2,17 +2,19 @@ name: Build MOZ Unit
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         gd: ['2074', '2081']
+        target: [Win64, Android64]
         include:
           - { target: Win64, os: windows-latest }
-          - { target: Android32, os: ubuntu-latest }
           - { target: Android64, os: ubuntu-latest }
-        target: [Win64, Android32, Android64]
     name: GD ${{ matrix.gd }} ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -24,9 +26,9 @@ jobs:
         id: build
         with:
           sdk: given
+          target: ${{ matrix.target }}
           # pin bindings to match each SDK version (latest main breaks old SDKs)
           bindings-ref: ${{ matrix.gd == '2074' && '262722335fa38846bd3df71ea6cad2d615534b6e' || '7431f0cf02fac40e6fa04faf30a7e248a6fee60d' }}
-          target: ${{ matrix.target }}
           # build Codegen from the pinned bindings instead of downloading the latest one
           configure-args: -DSKIP_BUILDING_CODEGEN=OFF
       - uses: actions/upload-artifact@v4
@@ -36,7 +38,7 @@ jobs:
           if-no-files-found: error
 
   merge:
-    name: One file for Windows + Android (GD ${{ matrix.gd }})
+    name: One .geode for Windows + Android (GD ${{ matrix.gd }})
     needs: build
     runs-on: ubuntu-latest
     strategy:
@@ -60,12 +62,22 @@ jobs:
         run: |
           chmod +x cli/geode
           mapfile -t files < <(find parts -name '*.geode' | sort)
-          if [ "${#files[@]}" -ne 3 ]; then echo "Expected 3 builds, got ${#files[@]}"; exit 1; fi
+          if [ "${#files[@]}" -ne 2 ]; then echo "Expected 2 builds, got ${#files[@]}"; exit 1; fi
           cli/geode package merge "${files[@]}"
           mkdir out
-          cp "${files[0]}" out/
-      - uses: actions/upload-artifact@v4
+          cp "${files[0]}" "out/MOZ-Unit-GD-${{ matrix.gd }}.geode"
+      # archive: false uploads the .geode itself, not a zip
+      - uses: actions/upload-artifact@v7
         with:
-          name: MOZ-Unit-GD-${{ matrix.gd }}-Windows-Android
-          path: out/*.geode
+          path: out/MOZ-Unit-GD-${{ matrix.gd }}.geode
+          archive: false
           if-no-files-found: error
+
+  cleanup:
+    name: Remove temporary parts
+    needs: merge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: geekyeggo/delete-artifact@v5
+        with:
+          name: part-*
