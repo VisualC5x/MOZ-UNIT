@@ -3,7 +3,7 @@
     "gd": { "win": "2.2081", "android": "2.2081" },
     "id": "lntb017.mozunit",
     "name": "MOZ Unit",
-    "version": "v1.4.0",
+    "version": "v1.5.0",
     "developer": "lntb017",
     "description": "Banana macro bot: P1 / P2 recording, .gdr files and showcase SuperTools",
     "resources": { "sprites": ["resources/*.png"] }
