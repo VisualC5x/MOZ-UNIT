@@ -278,6 +278,7 @@ static void keepBest(bool a, bool b) {
 }
 
 static void clearSlot(int sl) {
+    if (!g.slot[sl].empty()) geode::log::info("clear P{}: {} inputs", sl + 1, g.slot[sl].size());
     g.slot[sl].clear();
     g.best[sl].clear();
     g.path[sl].clear();
@@ -2627,7 +2628,11 @@ class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
         // what the game was doing when each checkpoint was placed
         struct Side { double yVel = 0.0, xVel = 0.0; bool ground = false, buffered = false; };
-        struct Saved { int frame = 0; Side p1, p2; };
+        struct Saved {
+            int frame = 0; Side p1, p2;
+            int session = -1;                  // recording these sizes belong to
+            size_t inputs[2] = {0, 0}, points[2] = {0, 0};
+        };
         std::unordered_map<CheckpointObject*, Saved> checkpoints;
         CCLabelBMFont* hud = nullptr;
         CCLabelBMFont* state = nullptr;
@@ -2687,7 +2692,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         std::sort(list.begin(), list.end(), [](auto a, auto b) { return a->getPositionX() < b->getPositionX(); });
         int count = static_cast<int>(list.size()) + 1;
         m_fields->start = (m_fields->start + 1 + step + count) % count - 1;
-        g.mode = Mode::Idle; // macros belong to one starting point
+        stopBot(); // macros belong to one starting point; a recording is kept, not dropped
         m_isTestMode = true;
         auto target = m_fields->start < 0 ? nullptr : list[m_fields->start];
 #if GEODE_COMP_GD_VERSION >= 22090
@@ -2818,7 +2823,9 @@ class $modify(MozPlayLayer, PlayLayer) {
         }
         auto& trail = m_fields->trail;
         trail.push_back(m_player1->getObjectRect());
-        if (trail.size() > 40) trail.erase(trail.begin());
+        bool dual = m_gameState.m_isDualMode && m_player2;
+        if (dual) trail.push_back(m_player2->getObjectRect());
+        while (trail.size() > (dual ? 80u : 40u)) trail.erase(trail.begin());
         for (auto const& r : trail) add(r, {1.f, 1.f, 0.f, .5f});
     }
 
@@ -2962,7 +2969,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (m_fields->hud) m_fields->hud->setString(text.c_str());
         if (auto state = m_fields->state) {
             if (g.mode == Mode::Record) {
-                size_t count = g.simple ? g.slot[0].size() + g.slot[1].size() : g.slot[g.recSlot].size();
+                size_t count = g.simple ? shownCount(0) + shownCount(1) : shownCount(g.recSlot);
                 state->setString(fmt::format("REC {}  {} inputs", g.simple ? "" : g.recSlot ? "P2" : "P1", count).c_str());
                 state->setColor({255, 80, 80});
             } else if (g.mode == Mode::Play) {
@@ -2978,24 +2985,24 @@ class $modify(MozPlayLayer, PlayLayer) {
 
     void storeCheckpoint(CheckpointObject* cp) {
         if (g.mode == Mode::Play) return;
-        // createCheckpoint can be inlined by the game, so the frame is saved here too
-        if (cp && m_player1 && m_player2 && !m_fields->checkpoints.contains(cp)) {
-            auto side = [](PlayerObject* p) {
-                return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
-            };
-            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2)};
-        }
+        // createCheckpoint can be inlined by the game, so it is remembered here too.
+        // always overwritten: a new checkpoint may reuse the address of a removed one
+        if (cp) this->remember(cp);
         PlayLayer::storeCheckpoint(cp);
+    }
+
+    void remember(CheckpointObject* cp) {
+        if (!m_player1 || !m_player2) return;
+        auto side = [](PlayerObject* p) {
+            return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
+        };
+        m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2), g.session,
+            {g.slot[0].size(), g.slot[1].size()}, {g.path[0].size(), g.path[1].size()}};
     }
 
     CheckpointObject* createCheckpoint() {
         auto cp = PlayLayer::createCheckpoint();
-        if (cp && m_player1 && m_player2) {
-            auto side = [](PlayerObject* p) {
-                return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
-            };
-            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2)};
-        }
+        if (cp) this->remember(cp);
         return cp;
     }
 
@@ -3141,12 +3148,14 @@ class $modify(MozPlayLayer, PlayLayer) {
         // practice fix: the frame clock continues exactly from the checkpoint,
         // otherwise everything recorded before it gets cut off
         int frame = 0;
+        Fields::Saved const* mark = nullptr; // checkpoint of this recording
         bool unknown = false; // respawned at a checkpoint whose frame we don't have
         if (m_checkpointArray && m_checkpointArray->count() > 0) {
             auto cp = static_cast<CheckpointObject*>(m_checkpointArray->lastObject());
             auto it = m_fields->checkpoints.find(cp);
             if (it != m_fields->checkpoints.end()) {
                 auto const& saved = it->second;
+                if (saved.session == g.session) mark = &saved;
                 m_gameState.m_currentProgress = saved.frame;
                 auto restore = [](PlayerObject* p, Fields::Side const& v) {
                     p->m_yVelocity = v.yVel;
@@ -3180,7 +3189,7 @@ class $modify(MozPlayLayer, PlayLayer) {
                 }
         } else if (g.mode == Mode::Record && frame == 0)
             for (int sl = 0; sl < 2; sl++) {
-                bool mine = g.simple || sl == g.recSlot || (sl == 1 && !m_levelSettings->m_twoPlayerMode);
+                bool mine = g.simple || sl == g.recSlot || (g.fillP1 && sl == 0) || (sl == 1 && !m_levelSettings->m_twoPlayerMode);
                 if (mine && reach(g.slot[sl], g.path[sl]) > reach(g.best[sl], g.bestPath[sl])) {
                     g.best[sl] = g.slot[sl];
                     g.bestPath[sl] = g.path[sl];
@@ -3190,13 +3199,18 @@ class $modify(MozPlayLayer, PlayLayer) {
             for (int sl = 0; sl < 2; sl++) {
                 int own = m_levelSettings->m_twoPlayerMode ? sl : 0;
                 if (g.simple || own == g.recSlot || (g.fillP1 && own == 0))
-                    std::erase_if(g.path[sl], [frame](Pt const& p) { return p.frame >= frame; });
+                {
+                    if (mark) g.path[sl].resize(std::min(g.path[sl].size(), mark->points[sl]));
+                    else std::erase_if(g.path[sl], [frame](Pt const& p) { return p.frame >= frame; });
+                }
             }
         if (g.mode == Mode::Record)
             for (int sl = 0; sl < 2; sl++) {
                 if (!g.simple && sl != g.recSlot && !(g.fillP1 && sl == 0)) continue;
                 auto& s = g.slot[sl];
-                std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
+                // everything recorded before the checkpoint stays, exactly
+                if (mark) s.erase(s.begin() + std::min(s.size(), mark->inputs[sl]), s.end());
+                else std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
                 // release anything still held at the checkpoint
                 std::unordered_map<int, bool> held;
                 for (auto const& in : s) held[in.button] = in.down;
@@ -3210,6 +3224,10 @@ class $modify(MozPlayLayer, PlayLayer) {
                         if (p->m_holdingButtons[button])
                             s.emplace_back(frame, button, sl == 1, true);
             }
+        if (g.mode == Mode::Record)
+            geode::log::info("respawn: frame {} checkpoints {} known {} inputs {}/{} best {}/{}",
+                frame, m_checkpointArray ? m_checkpointArray->count() : 0, mark != nullptr,
+                g.slot[0].size(), g.slot[1].size(), g.best[0].size(), g.best[1].size());
         g.queue = merged(g.playSlot[0], g.playSlot[1]);
         g.next = 0;
         if (an.on) {
@@ -3232,10 +3250,10 @@ class $modify(MozPlayLayer, PlayLayer) {
     void levelComplete() {
         stopAnalysis("Level ended, analysis stopped");
         if (g.mode == Mode::Record) {
-            for (int sl = 0; sl < 2; sl++) {
-                g.best[sl].clear();
-                g.bestPath[sl].clear();
-            }
+            geode::log::info("level complete: frame {} inputs {}/{} best {}/{}", curFrame(this),
+                g.slot[0].size(), g.slot[1].size(), g.best[0].size(), g.best[1].size());
+            // the longest attempt wins; nothing is thrown away before it is saved
+            keepBest(g.simple || g.recSlot == 0, g.simple || g.recSlot == 1);
             toast(g.simple ? std::string("Macro recorded") : fmt::format("P{} recorded", g.recSlot + 1));
             if (Mod::get()->getSavedValue<bool>("autosave", true)) {
                 if (g.simple) saveMacro(true, true, "FINAL");
