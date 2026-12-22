@@ -2,6 +2,17 @@
 
 ## Latest
 
+### 2-player recording
+- Recording one player replays the other one for the whole level, also after the dual portal, with Frame Fix
+- Record and Play no longer start from a StartPos
+- Frame Fix never moves a player far (camera stays with the players)
+- Icons are no longer hidden (fixes broken trails and particles)
+- Stop, or switching players, keeps the longest attempt
+- A button held while respawning is recorded
+- A run with both players is saved as one Full macro
+
+## Older
+
 ### Input fix
 - Frame counting, practice recording and Frame Advance are back to how v1.8.1 did them
 - Only the run being recorded is saved and played; an older longer attempt is no longer used

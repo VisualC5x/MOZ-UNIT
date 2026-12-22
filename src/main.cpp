@@ -255,9 +255,9 @@ static int reach(std::vector<MozInput> const& v, std::vector<Pt> const& path) {
     return std::max(lastFrame(v), path.empty() ? -1 : path.back().frame);
 }
 
-// a longer attempt that was lost by dying wins over the current one (not in practice mode)
-static bool useBest(int) {
-    return false;
+// a longer attempt that was lost by dying wins over the current one
+static bool useBest(int sl) {
+    return reach(g.best[sl], g.bestPath[sl]) > reach(g.slot[sl], g.path[sl]);
 }
 static std::vector<MozInput> const& kept(int sl) { return useBest(sl) ? g.best[sl] : g.slot[sl]; }
 static std::vector<Pt> const& keptPath(int sl) { return useBest(sl) ? g.bestPath[sl] : g.path[sl]; }
@@ -452,6 +452,8 @@ static void loadMacro(std::filesystem::path const& path) {
 }
 
 // ================= game control =================
+static bool s_hasStartPos = false;
+
 static void restartLevel() {
     // runs next frame, after the popup is fully closed, so its touch lock
     // is gone before the pause layer is removed
@@ -467,6 +469,17 @@ static void restartLevel() {
             pl->removeCheckpoint(false);
             if (pl->m_checkpointArray->count() >= before) break;
         }
+        // a StartPos would make the run begin in the middle of the level
+        if (s_hasStartPos) {
+#if GEODE_COMP_GD_VERSION >= 22090
+            pl->removeAllCheckpoints();
+            pl->m_startPosObject = nullptr;
+#else
+            pl->m_currentCheckpoint = nullptr;
+            pl->setStartPosObject(nullptr);
+#endif
+            pl->m_isTestMode = true;
+        }
         pl->resetLevelFromStart();
         pl->startMusic();
     });
@@ -478,7 +491,9 @@ static bool startRecord(int slot) {
     if (!pl) return toast("Enter a level first"), false;
     if (slot == 1 && !pl->m_levelSettings->m_twoPlayerMode)
         return toast("P2 needs a 2-player level"), false;
-    if (slot == 1) keepBest(true, false);
+    bool two = pl->m_levelSettings->m_twoPlayerMode;
+    int other = 1 - slot;
+    if (two) keepBest(other == 0, other == 1);
     releaseBot();
     clearQueue();
     g.session++;
@@ -489,11 +504,14 @@ static bool startRecord(int slot) {
     if (!pl->m_levelSettings->m_twoPlayerMode) g.path[1].clear();
     g.slot[slot].reserve(8192); // no reallocation hitches while recording
     g.playSlot[slot] = false;
-    g.playSlot[1 - slot] = false; // the other player does nothing while recording
-    // before the dual portal there is only one player, so P1 has to get us there
-    g.lead = slot == 1 && !g.slot[0].empty();
+    // the other player plays its recorded run, before and after the dual portal
+    g.playSlot[other] = two && !g.slot[other].empty();
+    if (g.playSlot[other]) {
+        g.best[other].clear();
+        g.bestPath[other].clear();
+    }
+    g.lead = false;
     g.fillP1 = slot == 1 && g.slot[0].empty();
-    if (g.lead) g.playSlot[0] = true;
     restartLevel();
     return true;
 }
@@ -540,6 +558,7 @@ static void stopBot() {
     if (g.mode == Mode::Idle) return;
     releaseBot();
     clearQueue();
+    if (g.mode == Mode::Record) keepBest(g.simple || g.recSlot == 0, g.simple || g.recSlot == 1);
     g.mode = Mode::Idle;
     toast("Stopped");
 }
@@ -1675,7 +1694,7 @@ protected:
         toggle("Auto Save", "autosave", 95.f, 94.f, true, "Saves your recording when you finish or leave the level.");
         toggle("Position Fix", "posfix", 265.f, 94.f, true, "Puts the player back on the recorded position at every click so the replay does not drift.");
         toggle("HUD Label", "hud", 95.f, 65.f, true, "Shows REC, PLAY, noclip hits and death info in the top left corner.");
-        toggle("Hide Other", "noclip", 265.f, 65.f, true, "2-player levels: the player the bot is not using is hidden and cannot die.");
+        toggle("Protect Other", "noclip", 265.f, 65.f, true, "2-player levels: the player the bot is not using cannot die.");
         toggle("MOZ Dash Orb", "mozorb", 265.f, 36.f, true,
             "It is the MOZ item in the editor orb tab. Cube: jumps on touch. Wave: toggles hold at the middle. Other shapes: fly the way the orb points until you click.");
         toggle("Sync Speedhack", "musicsync", 95.f, 36.f, false,
@@ -2031,19 +2050,6 @@ static int unusedSlot(GJBaseGameLayer* l) {
     return -1;
 }
 
-// trails and particles are separate nodes, so they are hidden one by one
-static void showPlayer(PlayerObject* p, bool show) {
-    CCNode* nodes[] = {
-        p, p->m_regularTrail, p->m_shipStreak, p->m_waveTrail, p->m_ghostTrail,
-        p->m_playerGroundParticles, p->m_trailingParticles, p->m_shipClickParticles,
-        p->m_vehicleGroundParticles, p->m_ufoClickParticles, p->m_robotBurstParticles,
-        p->m_dashParticles, p->m_swingBurstParticles1, p->m_swingBurstParticles2,
-        p->m_landParticles0, p->m_landParticles1
-    };
-    for (auto node : nodes)
-        if (node) node->setVisible(show);
-}
-
 // ================= hooks =================
 class $modify(PauseLayer) {
     void customSetup() {
@@ -2300,7 +2306,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             // a dual macro on a normal level: P1 keeps its own clicks only
             if (in.player2 && !m_levelSettings->m_twoPlayerMode && g.playSlot[0] && !g.slot[0].empty()) continue;
             auto p = in.player2 ? m_player2 : m_player1;
-            if (in.fix && p && !p->m_isDead && offset == 0 && (!in.player2 || m_gameState.m_isDualMode) && (pathMode() || closeTo(p, in.x, in.y)) && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
+            if (in.fix && p && !p->m_isDead && offset == 0 && (!in.player2 || m_gameState.m_isDualMode) && closeTo(p, in.x, in.y) && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
                 p->m_position = CCPoint{in.x, in.y};
                 p->setPosition(CCPoint{in.x, in.y});
                 p->m_yVelocity = in.vel;
@@ -2425,8 +2431,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             auto p = sl ? m_player2 : m_player1;
             if (!p || p->m_isDead) continue;
             auto& path = g.path[sl];
-            if (g.mode == Mode::Record) {
-                if (!g.simple && own != g.recSlot && !(g.fillP1 && own == 0)) continue;
+            if (g.mode == Mode::Record && (g.simple || own == g.recSlot || (g.fillP1 && own == 0))) {
                 Pt now{frame, p->m_position.x, p->m_position.y, p->m_yVelocity, p->getRotation()};
                 if (!path.empty() && path.back().frame == frame) path.back() = now;
                 else if (path.empty() || path.back().frame < frame) path.push_back(now);
@@ -2435,7 +2440,6 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
                     [](Pt const& a, int f) { return a.frame < f; });
                 if (it == path.end() || (it->frame != frame && it == path.begin())) continue;
                 Pt to = *it;
-                if (std::abs(to.x - p->m_position.x) > 200.f) continue;
                 if (to.frame != frame) { // a converted TPS leaves gaps between points
                     auto const& from = *(it - 1);
                     float t = static_cast<float>(frame - from.frame) / static_cast<float>(to.frame - from.frame);
@@ -2444,6 +2448,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
                     to.vel = from.vel;
                     to.rot = from.rot;
                 }
+                if (!closeTo(p, to.x, to.y)) continue; // small drift only
                 p->m_position = CCPoint{to.x, to.y};
                 p->setPosition(CCPoint{to.x, to.y});
                 p->m_yVelocity = to.vel;
@@ -2504,7 +2509,6 @@ class $modify(MozPlayLayer, PlayLayer) {
         bool noclipped = false; // this attempt used noclip: don't save progress
         bool ownMusic = false;  // song / time warp triggers: leave the music to the level
         float syncWait = 0.f;
-        int hidden = -1;        // player slot currently hidden
         CCMenu* step = nullptr;                  // frame advance buttons
         CCMenuItemSpriteExtra* stepItem = nullptr;
         ButtonSprite* frameSprite = nullptr;
@@ -2579,6 +2583,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (!object) return;
         if (object->m_objectID == 1934 || object->m_objectID == 3605 || object->m_objectID == 1935)
             m_fields->ownMusic = true;
+        if (object->m_objectID == 31) s_hasStartPos = true;
         if (object->m_objectID == 31)
             m_fields->starts.push_back(static_cast<StartPosObject*>(object));
         auto type = object->m_objectType;
@@ -2716,6 +2721,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         s_blueOrbs.clear();
         s_touching.clear();
         s_mozOrbs.clear();
+        s_hasStartPos = false;
         s_orb = {};
         stopAnalysis("Analysis stopped");
         m_fields->layout = opt("layout"); // addObject runs inside init
@@ -2942,17 +2948,6 @@ class $modify(MozPlayLayer, PlayLayer) {
                 this->markCheckpoint();
             }
         }
-        int slot = unusedSlot(this);
-        int old = m_fields->hidden;
-        if (old >= 0 && old != slot) {
-            // player 2 only exists on screen during dual mode
-            if (auto p = old ? m_player2 : m_player1)
-                showPlayer(p, old == 0 || m_gameState.m_isDualMode);
-        }
-        if (slot >= 0) {
-            if (auto p = slot ? m_player2 : m_player1) showPlayer(p, false);
-        }
-        m_fields->hidden = slot;
     }
 
     // the unused player can't die either
@@ -3074,7 +3069,7 @@ class $modify(MozPlayLayer, PlayLayer) {
                 // record buttons the game still holds after the respawn
                 auto p = sl ? m_player2 : m_player1;
                 // a second icon outside 2-player levels has no input of its own
-                if (frame > 0 && p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode)))
+                if (p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode)))
                     for (int button = 1; button <= 3; button++)
                         if (p->m_holdingButtons[button])
                             s.emplace_back(frame, button, sl == 1, true);
@@ -3108,6 +3103,7 @@ class $modify(MozPlayLayer, PlayLayer) {
             toast(g.simple ? std::string("Macro recorded") : fmt::format("P{} recorded", g.recSlot + 1));
             if (Mod::get()->getSavedValue<bool>("autosave", true)) {
                 if (g.simple) saveMacro(true, true, "FINAL");
+                else if (!g.slot[1 - g.recSlot].empty()) saveMacro(true, true, "FINAL");
                 else saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
             }
         }
@@ -3125,6 +3121,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         // an unfinished recording is kept too
         if (g.mode == Mode::Record && Mod::get()->getSavedValue<bool>("autosave", true)) {
             if (g.simple) saveMacro(true, true, "FINAL");
+            else if (!g.slot[1 - g.recSlot].empty()) saveMacro(true, true, "FINAL");
             else saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
         }
         g.mode = Mode::Idle;

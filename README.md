@@ -3,9 +3,9 @@
 A macro bot for Geometry Dash that I built to be quick to use and not in your way. Record a run, play it back, render it, done.
 
 <!--latest-->
-**Latest: v1.8.24**
+**Latest: v1.8.18**
 
-[Home](https://github.com/VisualC5x/MOZ-UNIT) | [Download the latest release](https://github.com/VisualC5x/MOZ-UNIT/releases/tag/v1.8.24)
+[Home](https://github.com/VisualC5x/MOZ-UNIT) | [Download the latest release](https://github.com/VisualC5x/MOZ-UNIT/releases/tag/moz-unit)
 <!--/latest-->
 
 ## The good stuff
@@ -23,7 +23,7 @@ Record, Play, Speed, Noclip and Hitboxes. That's most of a normal session.
 Swift Click, Auto Swift, Auto Clicker, Gravity Lock, Wave Lock, Pad Freeze, Frame Advance, Noclip, Hitboxes, Auto Checkpoint, Death Info, Layout Mode, StartPos Switch, Click Overlay and Section Slowmo.
 
 ## Tools
-Playback offset, Macro TPS, FPS Bypass, Auto Save, Position Fix, HUD Label, Hide Other, MOZ Dash Orb and Sync Speedhack.
+Playback offset, Macro TPS, FPS Bypass, Auto Save, Position Fix, HUD Label, Protect Other, MOZ Dash Orb and Sync Speedhack.
 
 ## Versions
 | File | Geometry Dash | Platforms |
