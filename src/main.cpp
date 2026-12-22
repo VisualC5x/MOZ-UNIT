@@ -77,23 +77,18 @@ struct Bot {
     std::vector<int> presses;         // frames of recent presses
 } g;
 
-// separate sizing for mobile (bigger touch targets) and PC (compact)
-#ifdef GEODE_IS_MOBILE
-constexpr float UI_W = 480.f, UI_H = 300.f;
-#else
-constexpr float UI_W = 455.f, UI_H = 290.f;
-#endif
+constexpr float UI_W = 360.f, UI_H = 230.f;
 constexpr float KX = UI_W / 360.f, KY = UI_H / 230.f;
 static CCPoint at(float x, float y) { return {x * KX, y * KY}; }
 
 // ================= theme =================
 constexpr ccColor3B YELLOW{255, 225, 90};   // ripe banana
-constexpr ccColor3B DARK{54, 42, 12};
-constexpr ccColor3B PANEL{92, 71, 22};
-constexpr ccColor3B BUTTON{128, 96, 30};
+constexpr ccColor3B DARK{8, 8, 8};
+constexpr ccColor3B PANEL{18, 18, 18};
+constexpr ccColor3B BUTTON{34, 34, 34};
 constexpr ccColor3B RED{255, 110, 80};
-constexpr ccColor3B GREY{238, 214, 150};
-constexpr ccColor3B EDGE{245, 178, 72};      // pale banana orange
+constexpr ccColor3B GREY{160, 160, 160};
+constexpr ccColor3B EDGE{58, 58, 58};      // pale banana orange
 
 // rounded box with small corners
 static CCScale9Sprite* box(CCSize size, ccColor3B color, CCPoint pos) {
@@ -537,7 +532,7 @@ class FramePopup : public MozBase {
             auto c = windowColor(m.window);
             auto dot = CCDrawNode::create();
             dot->drawDot({x, y}, 18.f, {c.r / 255.f, c.g / 255.f, c.b / 255.f, 1.f});
-            dot->drawDot({x, y}, 14.f, {.15f, .11f, .03f, 1.f});
+            dot->drawDot({x, y}, 14.f, {.05f, .05f, .05f, 1.f});
             scroll->m_contentLayer->addChild(dot);
             auto n = CCLabelBMFont::create(windowText(m.window).c_str(), "bigFont.fnt");
             n->setScale(.45f);
@@ -557,128 +552,6 @@ public:
     static void open() {
         auto p = new FramePopup();
         if (p->start(360.f, 250.f)) {
-            p->autorelease();
-            p->show();
-        } else delete p;
-    }
-};
-
-// defined after EditPopup
-static void openEditor(std::filesystem::path const& path, std::function<void()> changed);
-
-// plain one-player bot with every setting in one scrolling list
-class SimpleBotPopup : public MozBase {
-    ScrollLayer* m_scroll = nullptr;
-    struct Row { std::string text; std::function<void()> fn; bool header = false; };
-
-    bool build() override {
-        skin("Simple Bot", 320.f, 260.f);
-        rebuild(0.f);
-        return true;
-    }
-    void later() { this->scheduleOnce(schedule_selector(SimpleBotPopup::rebuild), 0.f); }
-
-    void rebuild(float) {
-        float keep = 1.f; // stay at the same place in the list
-        bool first = !m_scroll;
-        if (m_scroll) {
-            keep = m_scroll->m_contentLayer->getPositionY();
-            m_scroll->removeFromParent();
-        }
-        std::vector<Row> rows;
-        auto head = [&rows](const char* t) { rows.push_back({t, nullptr, true}); };
-        auto add = [&rows](std::string t, std::function<void()> fn) { rows.push_back({std::move(t), std::move(fn)}); };
-        auto flag = [this, &add](const char* name, const char* key, bool def) {
-            bool on = Mod::get()->getSavedValue<bool>(key, def);
-            add(fmt::format("{}: {}", name, on ? "ON" : "OFF"), [this, key, on] {
-                Mod::get()->setSavedValue<bool>(key, !on);
-                applyFps();
-                later();
-            });
-        };
-        auto number = [this, &add](const char* name, const char* key, int def, int step, int lo, int hi) {
-            // tap to go up, wraps around at the end
-            int v = saved(key, def);
-            add(fmt::format("{}: {}", name, v), [this, key, v, step, lo, hi] {
-                store(key, v + step > hi ? lo : v + step);
-                later();
-            });
-        };
-
-        head("BOT");
-        add(fmt::format("Record ({} inputs)", g.slot[0].size()), [this] {
-            if (startRecord(0)) this->onClose(nullptr);
-        });
-        add("Play", [this] { if (startPlay(true, false)) this->onClose(nullptr); });
-        add("Stop", [] { stopAnalysis("Analysis stopped"); g.mode = Mode::Idle; toast("Stopped"); });
-        add("Save", [this] {
-            auto path = saveMacro(true, false, "P1");
-            if (!path.empty()) openEditor(path, [self = Ref(this)] { if (self->getParent()) self->later(); });
-        });
-        add("Clear recording", [this] { stopAnalysis("Analysis stopped"); g.slot[0].clear(); g.mode = Mode::Idle; later(); });
-
-        head("PLAYBACK");
-        add(fmt::format("Speed: x{}", g.speed), [this] {
-            g.speed = g.speed >= 2.f ? .25f : g.speed + .25f;
-            later();
-        });
-        number("Offset", "offset", 0, 1, -10, 10);
-        number("Macro TPS", "tps", 240, 60, 240, 2400);
-        flag("Position Fix", "posfix", true);
-        flag("Auto Save", "autosave", true);
-
-        head("HELPERS");
-        flag("Auto Checkpoint", "autocp", false);
-        flag("Noclip", "noclip-all", false);
-        flag("Hitboxes", "hitboxes", false);
-
-        head("SCREEN");
-        flag("HUD Label", "hud", true);
-        flag("Click Overlay", "overlay", false);
-        flag("Death Info", "deathinfo", false);
-
-        head("SAVED BOTS");
-        std::error_code ec;
-        for (auto const& e : std::filesystem::directory_iterator(macroDir(), ec)) {
-            auto path = e.path();
-            if (path.extension() != ".gdr" && path.extension() != ".json") continue;
-            add(utils::string::pathToString(path.stem()), [this, path] { loadMacro(path); later(); });
-        }
-
-        float height = std::max(200.f, rows.size() * 30.f);
-        m_scroll = ScrollLayer::create({290.f, 200.f});
-        m_scroll->setPosition({15.f, 18.f});
-        m_scroll->m_contentLayer->setContentSize({290.f, height});
-        auto menu = CCMenu::create();
-        menu->setPosition({0.f, 0.f});
-        m_scroll->m_contentLayer->addChild(menu);
-        for (size_t i = 0; i < rows.size(); i++) {
-            float y = height - 15.f - i * 30.f;
-            auto const& r = rows[i];
-            CCSize size{r.header ? 280.f : 260.f, 25.f};
-            auto node = frame(size, r.header ? YELLOW : EDGE, r.header ? YELLOW : BUTTON, 1.f);
-            auto l = CCLabelBMFont::create(r.text.c_str(), "bigFont.fnt");
-            l->setPosition({size.width / 2, size.height / 2 + 1.f});
-            l->limitLabelWidth(size.width - 14.f, .42f, .1f);
-            if (r.header) l->setColor(DARK);
-            node->addChild(l);
-            if (r.header) {
-                node->setPosition({145.f, y});
-                m_scroll->m_contentLayer->addChild(node);
-                continue;
-            }
-            auto item = CCMenuItemExt::createSpriteExtra(node, [fn = r.fn](CCMenuItemSpriteExtra*) { fn(); });
-            item->setPosition({145.f, y});
-            menu->addChild(item);
-        }
-        if (first) m_scroll->scrollToTop();
-        else m_scroll->m_contentLayer->setPositionY(std::clamp(keep, 200.f - height, 0.f));
-        m_mainLayer->addChild(m_scroll, 2);
-    }
-public:
-    static void open() {
-        auto p = new SimpleBotPopup();
-        if (p->start(320.f, 260.f)) {
             p->autorelease();
             p->show();
         } else delete p;
@@ -717,7 +590,7 @@ class EditPopup : public MozBase {
         return true;
     }
 
-    void small(CCMenu* menu, const char* text, float x, float y, float w, std::function<void()> fn) {
+    void smallButton(CCMenu* menu, const char* text, float x, float y, float w, std::function<void()> fn) {
         CCSize size{w, 20.f};
         auto node = frame(size, EDGE, BUTTON, 1.f);
         auto l = CCLabelBMFont::create(text, "bigFont.fnt");
@@ -785,7 +658,7 @@ class EditPopup : public MozBase {
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
         m_list->addChild(menu, 2);
-        small(menu, "Save", 312.f, 222.f, 60.f, [this] { save(); });
+        smallButton(menu, "Save", 312.f, 222.f, 60.f, [this] { save(); });
 
         std::vector<size_t> presses;
         for (size_t i = 0; i < m_macro.inputs.size(); i++)
@@ -806,20 +679,20 @@ class EditPopup : public MozBase {
             l->setScale(.65f);
             l->setPosition({14.f, y});
             m_list->addChild(l);
-            small(menu, "< f", 188.f, y, 30.f, [this, i] { move(i, -1); });
-            small(menu, "f >", 222.f, y, 30.f, [this, i] { move(i, 1); });
-            small(menu, "H-", 262.f, y, 28.f, [this, i] { hold(i, -1); });
-            small(menu, "H+", 294.f, y, 28.f, [this, i] { hold(i, 1); });
-            small(menu, "X", 334.f, y, 24.f, [this, i] { remove(i); });
+            smallButton(menu, "< f", 188.f, y, 30.f, [this, i] { move(i, -1); });
+            smallButton(menu, "f >", 222.f, y, 30.f, [this, i] { move(i, 1); });
+            smallButton(menu, "H-", 262.f, y, 28.f, [this, i] { hold(i, -1); });
+            smallButton(menu, "H+", 294.f, y, 28.f, [this, i] { hold(i, 1); });
+            smallButton(menu, "X", 334.f, y, 24.f, [this, i] { remove(i); });
         }
         auto count = CCLabelBMFont::create(fmt::format("{} / {}", m_page + 1, pages).c_str(), "bigFont.fnt");
         count->setScale(.4f);
         count->setPosition({180.f, 22.f});
         m_list->addChild(count);
-        small(menu, "<<", 80.f, 22.f, 36.f, [this] { m_page -= 10; later(); });
-        small(menu, "<", 122.f, 22.f, 36.f, [this] { m_page--; later(); });
-        small(menu, ">", 238.f, 22.f, 36.f, [this] { m_page++; later(); });
-        small(menu, ">>", 280.f, 22.f, 36.f, [this] { m_page += 10; later(); });
+        smallButton(menu, "<<", 80.f, 22.f, 36.f, [this] { m_page -= 10; later(); });
+        smallButton(menu, "<", 122.f, 22.f, 36.f, [this] { m_page--; later(); });
+        smallButton(menu, ">", 238.f, 22.f, 36.f, [this] { m_page++; later(); });
+        smallButton(menu, ">>", 280.f, 22.f, 36.f, [this] { m_page += 10; later(); });
     }
 public:
     static void open(std::filesystem::path const& path, std::function<void()> changed) {
@@ -843,14 +716,11 @@ public:
     }
 };
 
-static void openEditor(std::filesystem::path const& path, std::function<void()> changed) {
-    EditPopup::open(path, std::move(changed));
-}
-
 class MozPopup : public MozBase {
     CCNode* m_page = nullptr;
     CCMenu* m_menu = nullptr;
     int m_tab = 0;
+    int m_player = 0;
     int m_fileP = 0;
     int m_superP = 0;
     int m_kind = 0; // saved list: 0 full, 1 p1, 2 p2
@@ -875,7 +745,7 @@ protected:
     }
 
     static void line(CCNode* parent, CCPoint pos, float width) {
-        auto l = CCLayerColor::create({255, 190, 40, 170}, width, 1.f);
+        auto l = CCLayerColor::create({70, 70, 70, 255}, width, 1.f);
         l->setPosition(pos);
         parent->addChild(l, 1);
     }
@@ -900,7 +770,7 @@ protected:
 
     void button(const char* text, float x, float y, float w, std::function<void()> fn,
                 ccColor3B edge = EDGE, ccColor3B fill = BUTTON, ccColor3B textColor = {255, 255, 255}) {
-        CCSize size{w * KX, 21.f * KY};
+        CCSize size{w * KX, 19.f * KY};
         auto node = frame(size, edge, fill, 1.f);
         auto l = CCLabelBMFont::create(text, "bigFont.fnt");
         l->setPosition({size.width / 2, size.height / 2 + 1.f});
@@ -942,7 +812,7 @@ protected:
             button(tabs[i], 46.f + i * 67.f, 184.f, 63.f, [this, i] {
                 m_tab = i;
                 refresh();
-            }, on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : ccColor3B{255, 236, 170});
+            }, on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : ccColor3B{235, 235, 235});
         }
 
         if (m_tab == 0) macroTab();
@@ -953,39 +823,33 @@ protected:
     }
 
     void macroTab() {
-        for (int s = 0; s < 2; s++) {
-            float x = s == 0 ? 95.f : 265.f;
-            card(x, 101.f, 162.f, 124.f);
-            label(s ? "PLAYER 2" : "PLAYER 1", x, 150.f, .42f, YELLOW, 140.f);
-            label(fmt::format("{} inputs", g.slot[s].size()), x, 134.f, .28f, GREY, 140.f);
-            button("Record", x - 10.f, 112.f, 118.f, [this, s] {
-                if (startRecord(s)) close();
-            }, RED);
-            button("Play", x - 10.f, 86.f, 118.f, [this, s] {
-                if (startPlay(s == 0, s == 1)) close();
-            }, YELLOW);
-            button("Save", x - 10.f, 60.f, 118.f, [s] {
-                auto path = saveMacro(s == 0, s == 1, s ? "P2" : "P1");
-                if (!path.empty()) EditPopup::open(path, nullptr);
-            });
-            info(x + 66.f, 112.f, "Record", "Restarts the level and records this player's clicks. Other recorded player is replayed meanwhile.");
-            info(x + 66.f, 86.f, "Play", "Restarts the level and replays this player's recorded clicks.");
-            info(x + 66.f, 60.f, "Save", "Writes this player to a .gdr file named with level name, ID and player.");
+        bool two = PlayLayer::get() && PlayLayer::get()->m_levelSettings->m_twoPlayerMode;
+        int s = m_player;
+        card(180.f, 112.f, 336.f, 104.f);
+        for (int i = 0; i < 2; i++) {
+            bool on = s == i;
+            button(i ? "P2" : "P1", 145.f + i * 70.f, 150.f, 64.f, [this, i] { m_player = i; refresh(); },
+                on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : GREY);
         }
-        button("Play Both", 53.f, 17.f, 80.f, [this] {
-            if (startPlay(true, true)) close();
-        }, YELLOW);
-        button("Merge+Save", 138.f, 17.f, 80.f, [] {
+        label(fmt::format("{} inputs{}", g.slot[s].size(), s && !two ? " (needs 2-player)" : ""), 180.f, 128.f, .3f, GREY);
+        button("Record", 98.f, 101.f, 150.f, [this, s] { if (startRecord(s)) close(); }, RED);
+        button("Play", 262.f, 101.f, 150.f, [this, s] { if (startPlay(s == 0, s == 1)) close(); }, YELLOW);
+        button("Save", 98.f, 75.f, 150.f, [s] {
+            auto path = saveMacro(s == 0, s == 1, s ? "P2" : "P1");
+            if (!path.empty()) EditPopup::open(path, nullptr);
+        });
+        button("Stop", 262.f, 75.f, 150.f, [] {
+            stopAnalysis("Analysis stopped");
+            g.mode = Mode::Idle;
+            toast("Stopped");
+        });
+        button("Play Both", 66.f, 30.f, 104.f, [this] { if (startPlay(true, true)) close(); });
+        button("Merge+Save", 180.f, 30.f, 104.f, [] {
             if (g.slot[0].empty() || g.slot[1].empty()) return toast("Record P1 and P2 first");
             auto path = saveMacro(true, true, "FINAL");
             if (!path.empty()) EditPopup::open(path, nullptr);
         });
-        button("Stop", 223.f, 17.f, 80.f, [] {
-            stopAnalysis("Analysis stopped");
-            g.mode = Mode::Idle;
-            toast("Stopped");
-        }, RED);
-        button(fmt::format("Speed x{}", g.speed).c_str(), 308.f, 17.f, 80.f, [this] {
+        button(fmt::format("Speed x{}", g.speed).c_str(), 294.f, 30.f, 104.f, [this] {
             static const float steps[] = {.1f, .25f, .5f, .75f, 1.f, 1.5f, 2.f};
             float next = steps[0];
             for (float v : steps)
@@ -993,10 +857,6 @@ protected:
             g.speed = next;
             refresh();
         });
-        info(53.f, 34.f, "Play Both", "Replays Player 1 and Player 2 together.");
-        info(138.f, 34.f, "Merge+Save", "Joins P1 and P2 into one Full Bot file.");
-        info(223.f, 34.f, "Stop", "Turns recording and playback off.");
-        info(308.f, 34.f, "Speed", "Changes game speed and music pitch: 0.1x to 2x.");
     }
 
     void stepper(const char* text, const char* key, int def, int step, int lo, int hi,
@@ -1034,7 +894,7 @@ protected:
 
     void superTab() {
         struct Tool { const char* name; const char* key; const char* help; };
-        button(m_superP ? "< Page 1" : "Page 2 >", 45.f, 8.f, 62.f, [this] {
+        button(m_superP ? "< Page 1" : "Page 2 >", 45.f, 13.f, 62.f, [this] {
             m_superP = 1 - m_superP;
             refresh();
         }, YELLOW);
@@ -1048,11 +908,9 @@ protected:
             stepper("Speed %", "sec-speed", 50, 5, 10, 100, 265.f, 115.f, "Slow speed", "Speed inside the section.");
             stepper("From %", "sec-from", 50, 1, 0, 99, 95.f, 85.f, "From", "Where the slow part starts.");
             stepper("To %", "sec-to", 60, 1, 1, 100, 265.f, 85.f, "To", "Where the slow part ends.");
-            button("Frame Counter", 95.f, 50.f, 162.f, [this] { close(); FramePopup::open(); }, YELLOW);
-            button("Simple Bot", 265.f, 50.f, 162.f, [this] { close(); SimpleBotPopup::open(); }, YELLOW);
-            info(95.f, 28.f, "Frame Counter",
-                "Replays your full bot (P1 and P2) and shifts each click frame by frame to find how many frames work. A click passes if you survive until the next one. Coloured circles appear where you clicked.");
-            info(265.f, 28.f, "Simple Bot", "A one-player bot with all its settings in one scrolling list.");
+            button("Frame Counter", 180.f, 50.f, 200.f, [this] { close(); FramePopup::open(); }, YELLOW);
+            info(292.f, 50.f, "Frame Counter",
+                "Replays your full bot and shifts each click frame by frame to find how many frames work.");
             return;
         }
         static const Tool tools[] = {
@@ -1071,16 +929,16 @@ protected:
         };
         for (int i = 0; i < 12; i++) {
             float x = i % 2 ? 265.f : 95.f;
-            float y = 155.f - (i / 2) * 25.f;
+            float y = 156.f - (i / 2) * 23.f;
             toggle(tools[i].name, tools[i].key, x, y, false, tools[i].help);
         }
         if (auto gear = CCSprite::createWithSpriteFrameName("GJ_optionsBtn_001.png")) {
             gear->setScale(.28f);
             auto item = CCMenuItemExt::createSpriteExtra(gear, [](CCMenuItemSpriteExtra*) { LayoutPopup::open(); });
-            item->setPosition(at(354.f, 30.f));
+            item->setPosition(at(310.f, 13.f));
             m_menu->addChild(item);
         }
-        stepper("Interval", "cps-frames", 12, 2, 2, 120, 180.f, 8.f, "Click interval",
+        stepper("Interval", "cps-frames", 12, 2, 2, 120, 180.f, 13.f, "Click interval",
             "Frames between clicks for Auto Clicker and Auto Swift.");
     }
 
@@ -1138,7 +996,7 @@ protected:
         }
         info(354.f, 157.f, "Saved bots",
             "Full Bot: both players. P1 Bot / P2 Bot: one player. Loading P1 then P2 keeps both. .gdr and .gdr.json files from other bots can be put in the folder.");
-        button("Folder", 325.f, 8.f, 52.f, [] { (void)utils::file::openFolder(macroDir()); });
+        button("Folder", 325.f, 14.f, 52.f, [] { (void)utils::file::openFolder(macroDir()); });
         std::erase_if(files, [this](std::filesystem::path const& path) {
             auto stem = utils::string::pathToString(path.stem());
             auto has = [&stem](const char* a, const char* b) {
@@ -1395,7 +1253,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         while (g.next < g.queue.size() && static_cast<int>(g.queue[g.next].frame) + offset <= frame) {
             auto const& in = g.queue[g.next++];
             auto p = in.player2 ? m_player2 : m_player1;
-            if (in.fix && p && offset == 0 && !an.on && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
+            if (in.fix && p && offset == 0 && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
                 p->m_position = CCPoint{in.x, in.y};
                 p->setPosition(CCPoint{in.x, in.y});
                 p->m_yVelocity = in.vel;
@@ -1783,7 +1641,13 @@ class $modify(MozPlayLayer, PlayLayer) {
                 if (!an.on) {}
                 else if (an.i >= an.clicks.size()) {
                     stopAnalysis("Analysis done");
-                    queueInMainThread([] { if (auto pl = PlayLayer::get()) pl->resetLevelFromStart(); });
+                    queueInMainThread([] {
+                        auto pl = PlayLayer::get();
+                        if (!pl) return;
+                        pl->resetLevelFromStart();
+                        pl->pauseGame(false);
+                        FramePopup::open(); // show the results right away
+                    });
                 }
                 else {
                     an.waiting = true;
