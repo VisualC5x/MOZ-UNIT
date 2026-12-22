@@ -1030,6 +1030,15 @@ class MozBase : public Popup {
 class MozBase : public Popup<> {
 #endif
 protected:
+    CCLayerGradient* m_glow = nullptr; // accent colored gradient of the background
+
+    // recolors the gradient when the theme changes
+    void tintGlow() {
+        if (!m_glow) return;
+        m_glow->setStartColor(YELLOW);
+        m_glow->setEndColor(YELLOW);
+    }
+
     virtual bool build() = 0;
 #if GEODE_COMP_GD_VERSION >= 22081
     bool start(float w, float h) { return Popup::init(w, h, "square02b_001.png") && build(); }
@@ -1056,6 +1065,11 @@ protected:
         tint->setOpacity(170);
         m_mainLayer->addChild(tint, -3);
         m_mainLayer->addChild(shade({w - 10.f, h - 10.f}, {45, 45, 45, 80}, {0, 0, 0, 120}, mid), -2);
+        // soft diagonal gradient: accent color in the top left, fading out to the bottom right
+        m_glow = CCLayerGradient::create({YELLOW.r, YELLOW.g, YELLOW.b, 55}, {YELLOW.r, YELLOW.g, YELLOW.b, 0}, {.7f, -1.f});
+        m_glow->setContentSize({w - 10.f, h - 10.f});
+        m_glow->setPosition({5.f, 5.f});
+        m_mainLayer->addChild(m_glow, -2);
         m_mainLayer->addChild(shade({w - 16.f, 1.2f}, {255, 255, 255, 110}, {255, 255, 255, 110}, {w / 2, h - 3.5f}), -1);
     }
 };
@@ -1644,6 +1658,7 @@ protected:
             store("accent", (accent + 1) % 5);
             YELLOW = ACCENTS[(accent + 1) % 5].color;
             m_title->setColor(YELLOW);
+            tintGlow();
             refresh();
         }, YELLOW);
     }

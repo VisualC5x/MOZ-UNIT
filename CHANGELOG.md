@@ -1,5 +1,8 @@
 ## What's New in v1.8
 
+### Changed
+- Menu background: a soft gradient in the theme color over the frosted glass
+
 ### Fixed
 - Windows build error on all three versions
 - Swift Click together with Scarlet Utils Maintain Gravity no longer spams clicks
