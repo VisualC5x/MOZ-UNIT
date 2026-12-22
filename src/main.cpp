@@ -132,6 +132,9 @@ struct Bot {
     int deaths = 0;                   // deaths ignored by noclip
     bool held = false;                // jump held by the user (Auto Swift)
     bool autoInput = false;
+    bool autoHeld = false;            // Auto Clicker is holding the button
+    int autoFrame = -1;               // last frame Auto Clicker / Auto Swift acted on
+    int swiftFrame[2] = {-100, -100}; // frame of the last swift release
     int lastClick = -1;               // frame of the last press
     std::string death;                // last death info
     float slow = 1.f;                 // section slowmo factor
@@ -225,9 +228,10 @@ static CCSprite* blurred(CCRect const& area) {
     CCSize half{win.width / 4, win.height / 4}, tiny{win.width / 12, win.height / 12};
     auto mid = shrink(part(full, .25f), half);
     if (!mid) return nullptr;
-    auto small = shrink(part(mid, 1.f / 3.f), tiny);
-    if (!small) return nullptr;
-    auto spr = CCSprite::createWithTexture(small->getSprite()->getTexture(),
+    // not named "small": Windows headers define that word as a macro
+    auto blur = shrink(part(mid, 1.f / 3.f), tiny);
+    if (!blur) return nullptr;
+    auto spr = CCSprite::createWithTexture(blur->getSprite()->getTexture(),
         {area.origin.x / 12, area.origin.y / 12, area.size.width / 12, area.size.height / 12});
     spr->setFlipY(true);
     spr->setScale(12.f);
@@ -311,6 +315,13 @@ static std::vector<MozInput> merged(bool a, bool b) {
 }
 
 static void toast(std::string const& msg) {
+    // the same message is not stacked again and again
+    static std::string last;
+    static auto when = std::chrono::steady_clock::time_point{};
+    auto now = std::chrono::steady_clock::now();
+    if (msg == last && now - when < std::chrono::milliseconds(1500)) return;
+    last = msg;
+    when = now;
     Notification::create(msg, NotificationIcon::Info)->show();
 }
 
@@ -391,6 +402,31 @@ static std::filesystem::path saveMacro(bool a, bool b, std::string const& tag) {
     return res ? macroDir() / name : std::filesystem::path();
 }
 
+// releases whatever the bot itself is holding, so no icon stays stuck
+static void releaseBot() {
+    auto pl = PlayLayer::get();
+    if (!pl || g.mode == Mode::Idle || !pl->m_player1 || !pl->m_player2) return;
+    bool two = pl->m_levelSettings->m_twoPlayerMode;
+    bool flip = two && GameManager::sharedState()->getGameVariable("0010");
+    for (int sl = 0; sl < 2; sl++) {
+        // while recording only the replayed player is released
+        if (g.mode == Mode::Record && !g.playSlot[sl]) continue;
+        auto p = sl ? pl->m_player2 : pl->m_player1;
+        for (int button = 1; button <= 3; button++)
+            if (p->m_holdingButtons[button]) {
+                g.injecting = true;
+                pl->handleButton(false, button, (sl == 0) != flip);
+                g.injecting = false;
+            }
+    }
+}
+
+// drops the old playback queue until the level restarts
+static void clearQueue() {
+    g.queue.clear();
+    g.next = 0;
+}
+
 static void loadMacro(std::filesystem::path const& path) {
     auto data = file::readBinary(toGeode(path));
     if (!data) return toast("Cannot read file");
@@ -398,6 +434,8 @@ static void loadMacro(std::filesystem::path const& path) {
         std::vector<uint8_t> bytes = data.unwrap();
         auto m = MozMacro::importData(bytes);
         stopAnalysis("Analysis stopped");
+        releaseBot();
+        clearQueue();
         // a P1 file only replaces P1, so P1 and P2 files can be loaded and merged
         for (int sl = 0; sl < 2; sl++)
             if (!m.path[sl].empty() || std::any_of(m.inputs.begin(), m.inputs.end(),
@@ -412,12 +450,17 @@ static void loadMacro(std::filesystem::path const& path) {
         }
         for (int sl = 0; sl < 2; sl++) {
             for (auto& p : m.path[sl]) p.frame = static_cast<int>(p.frame * scale + .5);
+            std::stable_sort(m.path[sl].begin(), m.path[sl].end(),
+                [](Pt const& a, Pt const& b) { return a.frame < b.frame; });
             if (!m.path[sl].empty()) g.path[sl] = std::move(m.path[sl]);
         }
         g.playSlot[0] = g.playSlot[1] = false;
-        g.levelName = m.levelInfo.name;
-        g.levelID = m.levelInfo.id;
-        g.loaded = true;
+        // inside a level the macro belongs to that level; outside, it waits for the next one
+        if (!PlayLayer::get()) {
+            g.levelName = m.levelInfo.name;
+            g.levelID = m.levelInfo.id;
+            g.loaded = true;
+        }
         g.mode = Mode::Idle;
         toast(fmt::format("Loaded: P1 {} / P2 {}", g.slot[0].size(), g.slot[1].size()));
     } catch (std::exception const&) {
@@ -446,6 +489,8 @@ static bool startRecord(int slot) {
     if (slot == 1 && !pl->m_levelSettings->m_twoPlayerMode)
         return toast("P2 needs a 2-player level"), false;
     if (slot == 1) keepBest(true, false);
+    releaseBot();
+    clearQueue();
     g.mode = Mode::Record;
     g.simple = false;
     g.recSlot = slot;
@@ -465,6 +510,8 @@ static bool startRecord(int slot) {
 static bool startSimple() {
     stopAnalysis("Analysis stopped");
     if (!PlayLayer::get()) return toast("Enter a level first"), false;
+    releaseBot();
+    clearQueue();
     g.mode = Mode::Record;
     g.simple = true;
     g.recSlot = 0;
@@ -483,6 +530,8 @@ static bool startPlay(bool a, bool b) {
     if (!PlayLayer::get()) return toast("Enter a level first"), false;
     keepBest(a || b, b);
     if ((!a || g.slot[0].empty()) && (!b || g.slot[1].empty())) return toast("Macro is empty"), false;
+    releaseBot();
+    clearQueue();
     g.mode = Mode::Play;
     g.playSlot[0] = a;
     g.playSlot[1] = b;
@@ -493,22 +542,11 @@ static bool startPlay(bool a, bool b) {
     return true;
 }
 
-// stopping in the middle of a hold must not leave the icon stuck
 static void stopBot() {
     stopAnalysis("Analysis stopped");
-    auto pl = PlayLayer::get();
-    if (pl && g.mode == Mode::Play && pl->m_player1 && pl->m_player2) {
-        bool flip = pl->m_levelSettings->m_twoPlayerMode && GameManager::sharedState()->getGameVariable("0010");
-        for (int sl = 0; sl < 2; sl++) {
-            auto p = sl ? pl->m_player2 : pl->m_player1;
-            for (int button = 1; button <= 3; button++)
-                if (p->m_holdingButtons[button]) {
-                    g.injecting = true;
-                    pl->handleButton(false, button, (sl == 0) != flip);
-                    g.injecting = false;
-                }
-        }
-    }
+    if (g.mode == Mode::Idle) return;
+    releaseBot();
+    clearQueue();
     g.mode = Mode::Idle;
     toast("Stopped");
 }
@@ -769,9 +807,9 @@ static bool videoWrite() { return rd.rec && worked(rd.rec->writeFrame(rd.pixels)
 #endif
 
 static void finishRender(std::string const& msg) {
-    rd.pending = false;
-    if (!rd.on) return;
-    rd.on = false;
+    if (!rd.on && !rd.pending) return;
+    if (rd.pending) rd.song.clear(); // nothing was captured, so there is nothing to mix
+    rd.on = rd.pending = false;
     videoClose();
     if (rd.fbo) glDeleteFramebuffers(1, &rd.fbo);
     if (rd.tex) ccGLDeleteTexture(rd.tex);
@@ -1683,6 +1721,8 @@ protected:
         button("Show Players 2s", 180.f, 52.f, 160.f, [this] { close(); markPlayers(); });
         button("Swap P1 / P2", 180.f, 30.f, 160.f, [this] {
             stopAnalysis("Analysis stopped");
+            releaseBot();
+            clearQueue();
             keepBest(true, true);
             g.best[0].clear();
             g.best[1].clear();
@@ -1857,6 +1897,9 @@ static bool handleKey(int key, bool down, bool repeat) {
     if (repeat) return s_down.contains(key);
     if (s_waiting >= 0) {
         // Escape clears the bind
+        if (key != static_cast<int>(KEY_Escape))
+            for (auto const& bind : BINDS)
+                if (saved(bind.key, 0) == key) store(bind.key, 0);
         store(BINDS[s_waiting].key, key == static_cast<int>(KEY_Escape) ? 0 : key);
         s_waiting = -1;
         if (s_bound) s_bound();
@@ -2099,12 +2142,13 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         }
         int slot = (two && isPlayer1 == this->flipped()) ? 1 : 0;
 
+        // ignore real input for a player the macro controls. This comes first: mods like
+        // Maintain Gravity send such inputs every tick and they must not count as clicks
+        if (g.mode != Mode::Idle && g.playSlot[slot]) return;
+
         if (button == 1 && !g.autoInput) g.held = down;
         if (down) g.lastClick = recFrame(this);
         if (down && !g.autoInput) s_orb.glide[slot].on = false; // a click ends the flight
-
-        // ignore real input for a player the macro controls
-        if (g.mode != Mode::Idle && g.playSlot[slot]) return;
 
         bool record = g.mode == Mode::Record && (g.simple || slot == g.recSlot || (g.fillP1 && slot == 0));
         if (record) {
@@ -2127,7 +2171,13 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         }
         this->note(down, button);
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
-        if (down && opt("swift")) {
+        // Swift Click only releases jumps. A press coming right back after a swift release
+        // is Maintain Gravity wanting the button held: releasing it again would loop forever
+        if (down && button == 1 && opt("swift")) {
+            int now = curFrame(this);
+            int gap = now - g.swiftFrame[slot];
+            if (scarlet && gap >= 0 && gap <= 1) return;
+            g.swiftFrame[slot] = now;
             bool was = g.autoInput;
             g.autoInput = true;
             this->handleButton(false, button, isPlayer1);
@@ -2156,21 +2206,39 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         }
     }
 
+    void autoInput(bool down) {
+        g.autoInput = true;
+        this->handleButton(down, 1, true);
+        g.autoInput = false;
+    }
+
     void autoClick() {
         auto pl = PlayLayer::get();
         if (!pl || static_cast<GJBaseGameLayer*>(pl) != this) return;
-        if (g.mode == Mode::Play || m_player1->m_isDead) return;
-        int every = clickInterval();
-        int step = curFrame(this) % every;
-        g.autoInput = true;
-        if (opt("autoswift") && g.held && step == 0) {
-            this->handleButton(false, 1, true);
-            this->handleButton(true, 1, true);
-        } else if (opt("clicker")) {
-            if (step == 0) this->handleButton(true, 1, true);
-            else if (step == every / 2 && !opt("swift")) this->handleButton(false, 1, true);
+        // turned off (or the bot took over) in the middle of a click: let go
+        if (g.autoHeld && (!opt("clicker") || g.mode == Mode::Play)) {
+            g.autoHeld = false;
+            if (!g.held) this->autoInput(false);
         }
-        g.autoInput = false;
+        if (g.mode == Mode::Play || m_player1->m_isDead) return;
+        int frame = curFrame(this);
+        // half ticks run the same frame twice: act once
+        if (frame == g.autoFrame) return;
+        g.autoFrame = frame;
+        int every = clickInterval();
+        int step = frame % every;
+        if (opt("autoswift") && g.held && step == 0) {
+            this->autoInput(false);
+            this->autoInput(true);
+        } else if (opt("clicker")) {
+            if (step == 0) {
+                g.autoHeld = !opt("swift");
+                this->autoInput(true);
+            } else if (g.autoHeld && step >= every / 2) {
+                g.autoHeld = false;
+                this->autoInput(false);
+            }
+        }
     }
 
     // blue pad and blue orb stacked on each other
@@ -2275,7 +2343,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 
     void update(float dt) {
         auto pl = PlayLayer::get();
-        if (pl && static_cast<GJBaseGameLayer*>(pl) == this && opt("frameadv")) {
+        if (pl && static_cast<GJBaseGameLayer*>(pl) == this && opt("frameadv") && !rd.on && !an.on) {
             if (!g.stepOnce) return;
             g.stepOnce = false;
             dt = 1.01f / static_cast<float>(macroTps());
@@ -2523,6 +2591,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         g.mode = Mode::Idle;
         g.death.clear();
         g.held = false;
+        g.autoHeld = false;
         g.inTick = false;
         g.stepKey = 0;
         s_bluePads.clear();
@@ -2743,6 +2812,9 @@ class $modify(MozPlayLayer, PlayLayer) {
         std::fill(std::begin(g.source), std::end(g.source), -1);
         g.deaths = 0;
         g.held = false;
+        g.autoHeld = false;
+        g.autoFrame = -1;
+        g.swiftFrame[0] = g.swiftFrame[1] = -100;
         g.lastClick = -1;
         g.pressed = false;
         g.presses.clear();
@@ -2781,11 +2853,9 @@ class $modify(MozPlayLayer, PlayLayer) {
                 if (g.simple || own == g.recSlot || (g.fillP1 && own == 0))
                     std::erase_if(g.path[sl], [frame](Pt const& p) { return p.frame >= frame; });
             }
-        if (g.mode == Mode::Record && g.fillP1)
-            std::erase_if(g.slot[0], [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
         if (g.mode == Mode::Record)
             for (int sl = 0; sl < 2; sl++) {
-                if (!g.simple && sl != g.recSlot) continue;
+                if (!g.simple && sl != g.recSlot && !(g.fillP1 && sl == 0)) continue;
                 auto& s = g.slot[sl];
                 std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
                 // release anything still held at the checkpoint
@@ -2795,7 +2865,8 @@ class $modify(MozPlayLayer, PlayLayer) {
                     if (down) s.emplace_back(frame, button, sl == 1, false);
                 // record buttons the game still holds after the respawn
                 auto p = sl ? m_player2 : m_player1;
-                if (frame > 0 && p && (sl == 0 || m_gameState.m_isDualMode))
+                // a second icon outside 2-player levels has no input of its own
+                if (frame > 0 && p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode)))
                     for (int button = 1; button <= 3; button++)
                         if (p->m_holdingButtons[button])
                             s.emplace_back(frame, button, sl == 1, true);

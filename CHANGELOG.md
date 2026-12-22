@@ -1,4 +1,21 @@
-## What's New
+## What's New in v1.8
+
+### Fixed
+- Windows build error on all three versions
+- Swift Click together with Scarlet Utils Maintain Gravity no longer spams clicks
+- Inputs sent by other mods to a bot-controlled player are ignored completely
+- Auto Clicker and Auto Swift no longer fire twice on one frame
+- Turning Auto Clicker off no longer leaves the button held
+- Swift Click only affects jumps, not platformer movement
+- Starting, loading or swapping a bot releases buttons the old one was holding
+- Loading a macro inside a level no longer renames that level
+- Leaving a level before a render starts now closes FFmpeg
+- Frame Advance no longer freezes a render or the Frame Counter
+- Practice checkpoints: no stuck button on the P1 part of a P2 recording
+- A key can only be bound to one action
+- The same notification is not repeated
+
+## Earlier
 
 ### Added
 - Simple Macro: record and play without choosing a player
