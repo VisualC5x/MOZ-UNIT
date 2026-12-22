@@ -1,6 +1,7 @@
 ## What's New
 
 ### Added
+- Level song in rendered videos
 - Render tab: export your bot as an MP4 video without game UI on 2.207, 2.208 and 2.209
 - Keys tab: custom keybinds for bot and tool actions (Windows)
 - Show Players button that marks P1 and P2 for 2 seconds
@@ -14,6 +15,8 @@
 - Layout Mode removes decoration and no-touch objects and uses a flat background and ground
 
 ### Fixed
+- Extra clicks from other mods reaching the second player while recording
+- Players not moving while recording or playing P2 before the dual portal
 - Menu buttons drawn outside the window
 - Frame Counter not returning results
 - Build errors on Windows and Android

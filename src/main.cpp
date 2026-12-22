@@ -107,6 +107,9 @@ struct Bot {
     std::string death;                // last death info
     float slow = 1.f;                 // section slowmo factor
     bool pressed = false;             // click overlay state
+    int source[4] = {-1, -1, -1, -1}; // side holding each button while recording
+    bool lead = false;                // P1 is replayed only until the dual part starts
+    bool fillP1 = false;              // P2 recording without a P1: keep the clicks before the split
     std::vector<int> presses;         // frames of recent presses
 } g;
 
@@ -311,6 +314,10 @@ static bool startRecord(int slot) {
     g.slot[slot].reserve(8192); // no reallocation hitches while recording
     g.playSlot[slot] = false;
     g.playSlot[1 - slot] = false; // the other player does nothing while recording
+    // before the dual portal there is only one player, so P1 has to get us there
+    g.lead = slot == 1 && !g.slot[0].empty();
+    g.fillP1 = slot == 1 && g.slot[0].empty();
+    if (g.lead) g.playSlot[0] = true;
     restartLevel();
     return true;
 }
@@ -322,6 +329,9 @@ static bool startPlay(bool a, bool b) {
     g.mode = Mode::Play;
     g.playSlot[0] = a;
     g.playSlot[1] = b;
+    g.fillP1 = false;
+    g.lead = !a && b && !g.slot[0].empty() && PlayLayer::get()->m_levelSettings->m_twoPlayerMode;
+    if (g.lead) g.playSlot[0] = true;
     restartLevel();
     return true;
 }
@@ -438,7 +448,8 @@ static struct Render {
     int w = 1280, h = 720, fps = 60;
     GLuint fbo = 0, tex = 0;
     std::vector<uint8_t> pixels;
-    std::filesystem::path file;
+    std::filesystem::path file, song;
+    float songStart = 0.f;
 #ifdef MOZ_FFMPEG_EXE
     HANDLE pipe = nullptr, process = nullptr;
 #else
@@ -450,6 +461,28 @@ static std::filesystem::path renderDir() {
     auto dir = toStd(Mod::get()->getSaveDir()) / "renders";
     (void)file::createDirectoryAll(toGeode(dir));
     return dir;
+}
+
+// level song as a real file (built-in songs are copied out of the game assets)
+static std::filesystem::path levelSong() {
+    auto pl = PlayLayer::get();
+    if (!pl) return {};
+    auto level = pl->m_level;
+    std::string name = level->m_songID
+        ? std::string(MusicDownloadManager::sharedState()->pathForSong(level->m_songID))
+        : std::string(LevelTools::getAudioFileName(level->m_audioTrack));
+    std::string full = std::string(CCFileUtils::sharedFileUtils()->fullPathForFilename(name.c_str(), false));
+    std::filesystem::path path(std::u8string(full.begin(), full.end()));
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec)) return path;
+
+    unsigned long size = 0;
+    auto data = CCFileUtils::sharedFileUtils()->getFileData(name.c_str(), "rb", &size);
+    if (!data) return {};
+    auto copy = renderDir() / "song.mp3";
+    bool ok = static_cast<bool>(file::writeBinary(toGeode(copy), ByteVector(data, data + size)));
+    delete[] data;
+    return ok ? copy : std::filesystem::path();
 }
 
 #ifdef MOZ_FFMPEG_EXE
@@ -474,7 +507,10 @@ static std::string videoOpen(bool hd) {
     std::wstring exe = std::filesystem::exists(local, ec) ? local.wstring() : std::wstring(L"ffmpeg.exe");
     std::wstring cmd = L"\"" + exe + L"\" -y -loglevel quiet -f rawvideo -pix_fmt rgba -s "
         + std::to_wstring(rd.w) + L"x" + std::to_wstring(rd.h) + L" -r " + std::to_wstring(rd.fps)
-        + L" -i - -vf vflip -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v "
+        + L" -i - " + (rd.song.empty() ? std::wstring()
+            : L"-ss " + std::to_wstring(rd.songStart) + L" -i \"" + rd.song.wstring()
+              + L"\" -map 0:v -map 1:a -c:a aac -b:a 192k -af apad -shortest ")
+        + L"-vf vflip -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v "
         + (hd ? L"20M" : L"10M") + L" \"" + rd.file.wstring() + L"\"";
 
     STARTUPINFOW si{};
@@ -512,8 +548,20 @@ template <class T> static bool worked(T const& r) {
 }
 
 static void videoClose() {
-    if (rd.rec) rd.rec->stop();
+    if (!rd.rec) return;
+    rd.rec->stop();
     rd.rec.reset();
+    std::error_code ec;
+    if (rd.song.empty() || !std::filesystem::exists(rd.file, ec)) return;
+    auto mixed = rd.file;
+    mixed.replace_filename("mixing.mp4");
+    if (worked(ffmpeg::events::AudioMixer::mixVideoAudio(rd.file, rd.song, mixed))) {
+        std::filesystem::remove(rd.file, ec);
+        std::filesystem::rename(mixed, rd.file, ec);
+    } else {
+        std::filesystem::remove(mixed, ec);
+        toast("Song could not be added");
+    }
 }
 
 static std::string videoOpen(bool hd) {
@@ -570,6 +618,9 @@ static void startRender() {
     do rd.file = renderDir() / fmt::format("level {} ({}).mp4", g.levelID, n++);
     while (std::filesystem::exists(rd.file, ec));
 
+    rd.song = levelSong();
+    rd.songStart = std::max(0.f, static_cast<float>(PlayLayer::get()->m_levelSettings->m_songOffset));
+    if (rd.song.empty()) toast("Song not found, rendering without it");
     auto error = videoOpen(hd);
     if (!error.empty()) return toast(error);
     if (!startPlay(true, true)) return videoClose();
@@ -1227,7 +1278,7 @@ protected:
         button("Frame Counter", 98.f, 85.f, 150.f, [this] { close(); FramePopup::open(); });
         button("Open Folder", 262.f, 85.f, 150.f, [] { (void)utils::file::openFolder(toGeode(renderDir())); });
         button("Check Update", 180.f, 30.f, 160.f, [] { checkUpdate(true); });
-        label("Video has no UI and no sound", 180.f, 62.f, .3f, GREY);
+        label("No UI, with level song", 180.f, 62.f, .3f, GREY);
     }
 
     void macroTab() {
@@ -1572,8 +1623,10 @@ static void addMozButton(CCNode* layer, char const* menuID) {
 
 // the slot the bot is not using in a 2-player level (-1 = none)
 static int unusedSlot(GJBaseGameLayer* l) {
-    if (g.mode == Mode::Idle || !l->m_levelSettings->m_twoPlayerMode) return -1;
+    // one player on screen: it is never hidden or protected
+    if (g.mode == Mode::Idle || !l->m_levelSettings->m_twoPlayerMode || !l->m_gameState.m_isDualMode) return -1;
     if (g.mode == Mode::Record) return 1 - g.recSlot;
+    if (g.lead) return 0;
     if (!Mod::get()->getSavedValue<bool>("noclip", true)) return -1;
     if (g.playSlot[0] != g.playSlot[1]) return g.playSlot[0] ? 1 : 0;
     return -1;
@@ -1712,8 +1765,16 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             return GJBaseGameLayer::handleButton(down, button, isPlayer1);
         }
 
-        bool two = m_levelSettings->m_twoPlayerMode;
-        if (g.mode == Mode::Record && two) isPlayer1 = g.recSlot == 0;
+        // until the split, every click belongs to the only player (P1)
+        bool two = m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode;
+        if (g.mode == Mode::Record && two) {
+            if (button >= 0 && button < 4) {
+                int side = isPlayer1 ? 0 : 1;
+                if (g.source[button] >= 0 && g.source[button] != side) return;
+                g.source[button] = down ? side : -1;
+            }
+            isPlayer1 = g.recSlot == 0;
+        }
         int slot = (two && !isPlayer1) ? 1 : 0;
 
         if (button == 1 && !g.autoInput) g.held = down;
@@ -1723,7 +1784,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         // ignore real input for a player the macro controls
         if (g.mode != Mode::Idle && g.playSlot[slot]) return;
 
-        if (g.mode == Mode::Record && slot == g.recSlot) {
+        if (g.mode == Mode::Record && (slot == g.recSlot || (g.fillP1 && slot == 0))) {
             MozInput in(curFrame(this), button, slot == 1, down);
             if (auto p = slot ? m_player2 : m_player1) {
                 in.fix = true;
@@ -1750,6 +1811,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         int offset = frameOffset();
         while (g.next < g.queue.size() && static_cast<int>(g.queue[g.next].frame) + offset <= frame) {
             auto const& in = g.queue[g.next++];
+            if (g.lead && !in.player2 && m_gameState.m_isDualMode) continue;
             auto p = in.player2 ? m_player2 : m_player1;
             if (in.fix && p && offset == 0 && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
                 p->m_position = CCPoint{in.x, in.y};
@@ -2300,6 +2362,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         // checkpoints of a noclipped run stay marked until a restart from zero
         if (!m_checkpointArray || m_checkpointArray->count() == 0) m_fields->noclipped = false;
         g.resetting = true;
+        std::fill(std::begin(g.source), std::end(g.source), -1);
         g.deaths = 0;
         g.held = false;
         g.lastClick = -1;
@@ -2326,6 +2389,8 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (g.mode == Mode::Idle) return;
 
         int frame = m_checkpointArray && m_checkpointArray->count() ? curFrame(this) : 0;
+        if (g.mode == Mode::Record && g.fillP1)
+            std::erase_if(g.slot[0], [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
         if (g.mode == Mode::Record) {
             auto& s = g.slot[g.recSlot];
             std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
