@@ -22,6 +22,7 @@
 #include <Geode/ui/ScrollLayer.hpp>
 #include <Geode/ui/TextInput.hpp>
 #include <gdr/gdr.hpp>
+#include "practice_fix.hpp"
 #include <algorithm>
 #include <cctype>
 #include <ctime>
@@ -225,23 +226,16 @@ static int frameOffset() {
     return an.on ? 0 : Mod::get()->getSavedValue<int>("offset", 0);
 }
 
+// frames come from the level time (as in xdBot): checkpoints restore it, teleports do not move it
+static int macroTps();
 static int curFrame(GJBaseGameLayer* l) {
-    return static_cast<int>(l->m_gameState.m_currentProgress);
+    return static_cast<int>(l->m_gameState.m_levelTime * macroTps() + .5);
 }
 
 // Frame Fix: the replayed player is locked onto the recorded path, on any level
 static bool pathMode() {
     return g.mode == Mode::Play && !an.on && frameOffset() == 0 &&
         Mod::get()->getSavedValue<bool>("framefix", true);
-}
-
-// is this icon (0 = P1, 1 = P2) being carried by the path right now?
-static bool pathLocked(GJBaseGameLayer* l, int sl) {
-    if (!pathMode()) return false;
-    int own = l->m_levelSettings->m_twoPlayerMode ? sl : 0;
-    auto const& path = g.path[sl];
-    int frame = curFrame(l);
-    return g.playSlot[own] && !path.empty() && frame >= path.front().frame && frame <= path.back().frame + 1;
 }
 
 // inputs are stamped with the same clock the playback reads them with
@@ -2427,16 +2421,11 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         int frame = curFrame(this);
         int offset = frameOffset();
         while (g.next < g.queue.size() && static_cast<int>(g.queue[g.next].frame) + offset <= frame) {
-            auto const& in = g.queue[g.next++];
+            auto const in = g.queue[g.next++]; // a copy: a click may rebuild the queue
             if (g.lead && !in.player2 && m_gameState.m_isDualMode) continue;
             // a dual macro on a normal level: P1 keeps its own clicks only
             if (in.player2 && !m_levelSettings->m_twoPlayerMode && g.playSlot[0] && !g.slot[0].empty()) continue;
             auto p = in.player2 ? m_player2 : m_player1;
-            if (in.fix && p && !p->m_isDead && offset == 0 && (!in.player2 || m_gameState.m_isDualMode) && closeTo(p, in.x, in.y) && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
-                p->m_position = CCPoint{in.x, in.y};
-                p->setPosition(CCPoint{in.x, in.y});
-                p->m_yVelocity = in.vel;
-            }
             if (an.on && an.phase == 0 && p && g.next - 1 == an.clicks[an.i]) an.pos = p->m_position;
             g.injecting = true;
             this->handleButton(in.down, in.button, in.player2 == this->flipped());
@@ -2575,9 +2564,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
                     to.rot = from.rot;
                 }
                 if (!closeTo(p, to.x, to.y)) continue; // small drift only
-                p->m_position = CCPoint{to.x, to.y};
                 p->setPosition(CCPoint{to.x, to.y});
-                p->m_yVelocity = to.vel;
                 if (to.rot > -99999.f) p->setRotation(to.rot);
             }
         }
@@ -2627,9 +2614,8 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
         // what the game was doing when each checkpoint was placed
-        struct Side { double yVel = 0.0, xVel = 0.0; bool ground = false, buffered = false; };
         struct Saved {
-            int frame = 0; Side p1, p2;
+            PlayerState p1, p2;
             int session = -1;                  // recording these sizes belong to
             size_t inputs[2] = {0, 0}, points[2] = {0, 0};
         };
@@ -2993,10 +2979,7 @@ class $modify(MozPlayLayer, PlayLayer) {
 
     void remember(CheckpointObject* cp) {
         if (!m_player1 || !m_player2) return;
-        auto side = [](PlayerObject* p) {
-            return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
-        };
-        m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2), g.session,
+        m_fields->checkpoints[cp] = {savePlayer(m_player1), savePlayer(m_player2), g.session,
             {g.slot[0].size(), g.slot[1].size()}, {g.path[0].size(), g.path[1].size()}};
     }
 
@@ -3095,11 +3078,6 @@ class $modify(MozPlayLayer, PlayLayer) {
             an.died = true; // next attempt starts from postUpdate
             return;
         }
-        if (object != m_anticheatSpike && (player == m_player1 || player == m_player2) &&
-            pathLocked(this, player == m_player2 ? 1 : 0)) {
-            m_fields->noclipped = true;
-            return;
-        }
         int slot = unusedSlot(this);
         if (slot >= 0 && object != m_anticheatSpike &&
             player == (slot ? m_player2 : m_player1)) {
@@ -3156,20 +3134,14 @@ class $modify(MozPlayLayer, PlayLayer) {
             if (it != m_fields->checkpoints.end()) {
                 auto const& saved = it->second;
                 if (saved.session == g.session) mark = &saved;
-                m_gameState.m_currentProgress = saved.frame;
-                auto restore = [](PlayerObject* p, Fields::Side const& v) {
-                    p->m_yVelocity = v.yVel;
-                    p->m_platformerXVelocity = v.xVel;
-                    p->m_isOnGround = v.ground;
-                    p->m_jumpBuffered = v.buffered;
-                };
-                restore(m_player1, saved.p1);
-                restore(m_player2, saved.p2);
+                if (g.mode == Mode::Record) {
+                    loadPlayer(m_player1, saved.p1);
+                    loadPlayer(m_player2, saved.p2);
+                }
             }
             frame = curFrame(this);
             unknown = it == m_fields->checkpoints.end() && frame <= 0;
         } else {
-            m_gameState.m_currentProgress = 0;
             m_fields->checkpoints.clear();
         }
         m_fields->lastCheckpoint = frame;
