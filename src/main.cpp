@@ -261,7 +261,12 @@ static bool useBest(int sl) {
 }
 static std::vector<MozInput> const& kept(int sl) { return useBest(sl) ? g.best[sl] : g.slot[sl]; }
 static std::vector<Pt> const& keptPath(int sl) { return useBest(sl) ? g.bestPath[sl] : g.path[sl]; }
-static size_t shownCount(int sl) { return g.mode == Mode::Record ? g.slot[sl].size() : kept(sl).size(); }
+static size_t shownCount(int sl) {
+    // in Practice a death never lowers the count: the longest attempt is shown
+    auto pl = PlayLayer::get();
+    if (g.mode == Mode::Record && !(pl && pl->m_isPracticeMode)) return g.slot[sl].size();
+    return kept(sl).size();
+}
 
 static void keepBest(bool a, bool b) {
     bool const use[2] = {a && useBest(0), b && useBest(1)}; // decided before anything is copied
@@ -1078,6 +1083,125 @@ static void checkUpdate(bool manual) {
 }
 
 // ================= popup =================
+// ================= mod page stats =================
+// Geode shows N/A for mods outside its index, so they are filled from GitHub releases
+struct Stats { int64_t downloads = 0; std::string first, firstTag, last, lastTag; };
+static Stats s_count; // being collected
+
+static void fetchStats(std::string const& repo, int page) {
+    auto url = fmt::format("https://api.github.com/repos/{}/releases?per_page=100&page={}", repo, page);
+    auto done = [repo, page](web::WebResponse const& res) {
+        auto json = res.json();
+        if (!res.ok() || !json) return; // the last good values stay
+        auto root = json.unwrap();
+        auto list = root.asArray();
+        if (!list) return;
+        size_t n = 0;
+        for (auto const& r : list.unwrap()) {
+            n++;
+            auto date = r["published_at"].asString().unwrapOr("");
+            if (date.size() < 10) continue;
+            auto title = r["name"].asString().unwrapOr("");
+            auto tag = title.substr(title.find_last_of(' ') + 1);
+            if (s_count.first.empty() || date < s_count.first) { s_count.first = date; s_count.firstTag = tag; }
+            if (date > s_count.last) { s_count.last = date; s_count.lastTag = tag; }
+            if (auto assets = r["assets"].asArray())
+                for (auto const& a : assets.unwrap()) {
+                    auto name = a["name"].asString().unwrapOr("");
+                    if (name.ends_with(".geode") || name.ends_with(".zip"))
+                        s_count.downloads += a["download_count"].asInt().unwrapOr(0);
+                }
+        }
+        if (n == 100 && page < 10)
+            return queueInMainThread([repo, page] { fetchStats(repo, page + 1); });
+        if (s_count.first.empty()) return;
+        auto mod = Mod::get();
+        mod->setSavedValue<std::string>("stat-downloads", std::to_string(s_count.downloads));
+        mod->setSavedValue<std::string>("stat-released", s_count.first.substr(0, 10) + " (" + s_count.firstTag + ")");
+        mod->setSavedValue<std::string>("stat-updated", s_count.last.substr(0, 10) + " (" + s_count.lastTag + ")");
+    };
+    // its own request holder, so an update check or download is never cancelled
+    auto req = web::WebRequest();
+    req.userAgent("MOZ-Unit");
+#if GEODE_COMP_GD_VERSION >= 22081
+    static async::TaskHolder<web::WebResponse> task;
+    task.spawn(req.get(url), [done](web::WebResponse res) { done(res); });
+#else
+    static EventListener<web::WebTask> listener;
+    static std::function<void(web::WebResponse const&)> next;
+    next = done;
+    listener.bind([](web::WebTask::Event* e) {
+        if (auto res = e->getValue()) {
+            auto fn = next;
+            fn(*res);
+        }
+    });
+    listener.setFilter(req.get(url));
+#endif
+}
+
+static void collectLabels(CCNode* node, std::vector<CCLabelBMFont*>& out) {
+    if (!node || !node->isVisible()) return;
+    if (auto label = typeinfo_cast<CCLabelBMFont*>(node)) out.push_back(label);
+    if (node->getChildrenCount() == 0) return;
+    for (auto child : CCArrayExt<CCNode*>(node->getChildren())) collectLabels(child, out);
+}
+
+// writes the values into the open MOZ Unit page
+static void fillModPage(CCNode* scene) {
+    if (!scene || scene->getChildrenCount() == 0) return;
+    for (auto layer : CCArrayExt<CCNode*>(scene->getChildren())) {
+        std::vector<CCLabelBMFont*> labels;
+        collectLabels(layer, labels);
+        bool ours = std::any_of(labels.begin(), labels.end(), [](CCLabelBMFont* l) {
+            return std::string_view(l->getString()).find("lntb017.mozunit") != std::string_view::npos;
+        });
+        if (!ours) continue;
+        for (auto label : labels) {
+            if (std::string_view(label->getString()) != "N/A") continue;
+            // the row's title is next to the value, one or two levels up
+            CCNode* row = label->getParent();
+            for (int up = 0; up < 2 && row; up++, row = row->getParent()) {
+                std::vector<CCLabelBMFont*> near;
+                collectLabels(row, near);
+                char const* key = nullptr;
+                int titles = 0;
+                for (auto l : near) {
+                    std::string_view t = l->getString();
+                    if (t.starts_with("Downloads")) key = "stat-downloads", titles++;
+                    else if (t.starts_with("Released")) key = "stat-released", titles++;
+                    else if (t.starts_with("Updated")) key = "stat-updated", titles++;
+                }
+                if (titles == 0) continue;
+                if (titles == 1) {
+                    auto value = Mod::get()->getSavedValue<std::string>(key, "");
+                    if (!value.empty()) {
+                        label->setString(value.c_str());
+                        label->getParent()->updateLayout();
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
+static void statsTick() {
+    static auto nextFetch = std::chrono::steady_clock::time_point{};
+    static auto nextFill = std::chrono::steady_clock::time_point{};
+    auto now = std::chrono::steady_clock::now();
+    if (now >= nextFill) {
+        nextFill = now + std::chrono::milliseconds(300);
+        fillModPage(CCDirector::get()->getRunningScene());
+    }
+    std::string repo = MOZ_REPO;
+    if (!repo.empty() && now >= nextFetch) {
+        nextFetch = now + std::chrono::minutes(10);
+        s_count = {};
+        fetchStats(repo, 1);
+    }
+}
+
 #if GEODE_COMP_GD_VERSION >= 22081
 class MozBase : public Popup {
 #else
@@ -2094,6 +2218,7 @@ class $modify(CCScheduler) {
                 checkUpdate(false);
             }
         }
+        if (!pl) statsTick();
         // music follows the speed; only touched when it has to change
         static float applied = 1.f;
         static float external = 1.f;
@@ -2853,6 +2978,13 @@ class $modify(MozPlayLayer, PlayLayer) {
 
     void storeCheckpoint(CheckpointObject* cp) {
         if (g.mode == Mode::Play) return;
+        // createCheckpoint can be inlined by the game, so the frame is saved here too
+        if (cp && m_player1 && m_player2 && !m_fields->checkpoints.contains(cp)) {
+            auto side = [](PlayerObject* p) {
+                return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
+            };
+            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2)};
+        }
         PlayLayer::storeCheckpoint(cp);
     }
 
@@ -3009,6 +3141,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         // practice fix: the frame clock continues exactly from the checkpoint,
         // otherwise everything recorded before it gets cut off
         int frame = 0;
+        bool unknown = false; // respawned at a checkpoint whose frame we don't have
         if (m_checkpointArray && m_checkpointArray->count() > 0) {
             auto cp = static_cast<CheckpointObject*>(m_checkpointArray->lastObject());
             auto it = m_fields->checkpoints.find(cp);
@@ -3025,6 +3158,7 @@ class $modify(MozPlayLayer, PlayLayer) {
                 restore(m_player2, saved.p2);
             }
             frame = curFrame(this);
+            unknown = it == m_fields->checkpoints.end() && frame <= 0;
         } else {
             m_gameState.m_currentProgress = 0;
             m_fields->checkpoints.clear();
@@ -3034,6 +3168,8 @@ class $modify(MozPlayLayer, PlayLayer) {
 
         if (rd.pending && g.mode == Mode::Play) { rd.pending = false; rd.on = true; }
         if (g.mode == Mode::Idle) return;
+        // never cut a recording when the respawn frame is unknown
+        if (g.mode == Mode::Record && unknown) return;
 
         if (g.mode == Mode::Record && frame == 0 && g.simple) {
             if (std::max(reach(g.slot[0], g.path[0]), reach(g.slot[1], g.path[1])) >

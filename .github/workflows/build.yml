@@ -2,7 +2,7 @@ name: Release MOZ Unit
 on:
   push:
     branches: [main, master]
-    paths-ignore: [README.md]
+    paths-ignore: [README.md, NEXT.md]
   workflow_dispatch:
 permissions:
   contents: write
@@ -27,6 +27,9 @@ jobs:
       - name: Select game version
         shell: bash
         run: jq --arg v "$TAG" '.version = $v' mod.${{ matrix.gd }}.json > mod.json
+      - name: Add this version to the changelog
+        shell: bash
+        run: python .github/changelog.py
       - uses: geode-sdk/build-geode-mod@main
         id: build
         with:
@@ -107,11 +110,12 @@ jobs:
           done
           (cd out && zip ../MOZ-UNIT.ALL.zip *.geode)
           echo "$TAG" > version.txt
+          python3 .github/changelog.py
           # every build is its own release, tagged with its version
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --clobber
           else
-            gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md --latest
+            gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file notes.md --latest
           fi
       - name: Update README
         run: |
@@ -126,8 +130,9 @@ jobs:
           PY
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md
-          git diff --cached --quiet || { git commit -m "README: $TAG"; git pull --rebase origin "$GITHUB_REF_NAME"; git push origin "HEAD:$GITHUB_REF_NAME"; }
+          : > NEXT.md
+          git add README.md changelog.md NEXT.md
+          git diff --cached --quiet || { git commit -m "Release notes: $TAG"; git pull --rebase origin "$GITHUB_REF_NAME"; git push origin "HEAD:$GITHUB_REF_NAME"; }
       - name: Delete temporary cache
         continue-on-error: true
         run: |
