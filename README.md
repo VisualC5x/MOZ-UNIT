@@ -3,9 +3,9 @@
 A macro bot for Geometry Dash that I built to be quick to use and not in your way. Record a run, play it back, render it, done.
 
 <!--latest-->
-**Latest: v1.8.18**
+**Latest: v1.8.24**
 
-[Home](https://github.com/VisualC5x/MOZ-UNIT) | [Download the latest release](https://github.com/VisualC5x/MOZ-UNIT/releases/tag/moz-unit)
+[Home](https://github.com/VisualC5x/MOZ-UNIT) | [Download the latest release](https://github.com/VisualC5x/MOZ-UNIT/releases/tag/v1.8.24)
 <!--/latest-->
 
 ## The good stuff
