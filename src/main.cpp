@@ -78,9 +78,38 @@ struct MozInput : gdr::Input {
     }
 };
 
+struct Pt { int frame; float x, y; double vel; };
+
 struct MozMacro : gdr::Replay<MozMacro, MozInput> {
+    std::vector<Pt> path[2];
     MozMacro() : Replay("MOZ Unit", "1.0.0") {}
+
+    void parseExtension(gdr::json::object_t obj) override {
+        if (!obj.contains("mozpath")) return;
+        auto& all = obj["mozpath"];
+        for (size_t sl = 0; sl < 2 && sl < all.size(); sl++)
+            for (auto& e : all[sl])
+                if (e.is_array() && e.size() == 4)
+                    path[sl].push_back({e[0].get<int>(), e[1].get<float>(), e[2].get<float>(), e[3].get<double>()});
+    }
+    gdr::json::object_t saveExtension() const override {
+        gdr::json::object_t obj;
+        if (path[0].empty() && path[1].empty()) return obj;
+        auto all = gdr::json::array();
+        for (int sl = 0; sl < 2; sl++) {
+            auto list = gdr::json::array();
+            for (auto const& p : path[sl]) list.push_back({p.frame, p.x, p.y, p.vel});
+            all.push_back(list);
+        }
+        obj["mozpath"] = all;
+        return obj;
+    }
 };
+
+// a replay may only correct small drift, never carry a player across the screen
+static bool closeTo(PlayerObject* p, float x, float y) {
+    return std::abs(p->m_position.x - x) < 30.f && std::abs(p->m_position.y - y) < 30.f;
+}
 
 // ================= state =================
 enum class Mode { Idle, Record, Play };
@@ -111,20 +140,33 @@ struct Bot {
     bool lead = false;                // P1 is replayed only until the dual part starts
     bool fillP1 = false;              // P2 recording without a P1: keep the clicks before the split
     std::vector<int> presses;         // frames of recent presses
+    bool simple = false;              // Simple Macro: both players as they are played
+    std::vector<MozInput> best[2];    // longest attempt, so a death does not lose it
+    bool inTick = false;              // inside processCommands
+    int tickFrame = 0;                // frame at the start of that tick
+    std::vector<Pt> path[2], bestPath[2];
+    int stepKey = 0;                  // frame step keys being held
+    float stepWait = 0.f;
 } g;
 
-constexpr float UI_W = 360.f, UI_H = 230.f;
-constexpr float KX = UI_W / 360.f, KY = UI_H / 230.f;
-static CCPoint at(float x, float y) { return {x * KX, y * KY}; }
+// the content is laid out on 360 x 230, the window adds a margin around it
+constexpr float UI_W = 396.f, UI_H = 256.f;
+constexpr float KX = 1.f, KY = 1.f;
+static CCPoint at(float x, float y) { return {x + 18.f, y + 12.f}; }
 
 // ================= theme =================
-constexpr ccColor3B YELLOW{255, 225, 90};   // ripe banana
+static ccColor3B YELLOW{255, 225, 90};       // accent, chosen in Tools
+struct Accent { const char* name; ccColor3B color; };
+static const Accent ACCENTS[] = {
+    {"Banana", {255, 225, 90}}, {"Sky", {90, 200, 255}}, {"Mint", {90, 235, 170}},
+    {"Pink", {255, 130, 190}}, {"Orange", {255, 165, 70}},
+};
 constexpr ccColor3B DARK{8, 8, 8};
 constexpr ccColor3B PANEL{18, 18, 18};
-constexpr ccColor3B BUTTON{34, 34, 34};
+constexpr ccColor3B BUTTON{30, 30, 30};
 constexpr ccColor3B RED{255, 110, 80};
 constexpr ccColor3B GREY{160, 160, 160};
-constexpr ccColor3B EDGE{58, 58, 58};      // pale banana orange
+constexpr ccColor3B EDGE{48, 48, 48};      // pale banana orange
 
 // rounded box with small corners
 static CCScale9Sprite* box(CCSize size, ccColor3B color, CCPoint pos) {
@@ -145,6 +187,51 @@ static CCNode* frame(CCSize size, ccColor3B edge, ccColor3B fill, float border =
     node->addChild(box(size, edge, mid));
     node->addChild(box({size.width - border * 2, size.height - border * 2}, fill, mid));
     return node;
+}
+
+// soft top-to-bottom shine over a rounded box
+static CCLayerGradient* shade(CCSize size, ccColor4B top, ccColor4B bottom, CCPoint mid) {
+    auto l = CCLayerGradient::create(top, bottom);
+    l->setContentSize(size);
+    l->setPosition({mid.x - size.width / 2, mid.y - size.height / 2});
+    return l;
+}
+
+// picture of the screen shrunk twice: stretched back it looks blurred
+static CCSprite* blurred(CCRect const& area) {
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene) return nullptr;
+    auto win = CCDirector::get()->getWinSize();
+    auto shrink = [](CCNode* node, CCSize size) -> CCRenderTexture* {
+        auto rt = CCRenderTexture::create(static_cast<int>(size.width), static_cast<int>(size.height),
+            kCCTexture2DPixelFormat_RGBA8888, 0x88F0 /* GL_DEPTH24_STENCIL8 */);
+        if (!rt) return nullptr;
+        rt->beginWithClear(0.f, 0.f, 0.f, 1.f);
+        node->visit();
+        rt->end();
+        return rt;
+    };
+    auto full = shrink(scene, win);
+    if (!full) return nullptr;
+    auto part = [](CCRenderTexture* rt, float scale) {
+        auto spr = CCSprite::createWithTexture(rt->getSprite()->getTexture(),
+            {CCPointZero, rt->getSprite()->getTexture()->getContentSize()});
+        spr->setFlipY(true);
+        spr->setAnchorPoint({0.f, 0.f});
+        spr->setScale(scale);
+        spr->setBlendFunc({GL_ONE, GL_ZERO});
+        return spr;
+    };
+    CCSize half{win.width / 4, win.height / 4}, tiny{win.width / 12, win.height / 12};
+    auto mid = shrink(part(full, .25f), half);
+    if (!mid) return nullptr;
+    auto small = shrink(part(mid, 1.f / 3.f), tiny);
+    if (!small) return nullptr;
+    auto spr = CCSprite::createWithTexture(small->getSprite()->getTexture(),
+        {area.origin.x / 12, area.origin.y / 12, area.size.width / 12, area.size.height / 12});
+    spr->setFlipY(true);
+    spr->setScale(12.f);
+    return spr;
 }
 
 // frame window analyzer: replays the macro with one click shifted at a time
@@ -172,7 +259,48 @@ static int curFrame(GJBaseGameLayer* l) {
     return static_cast<int>(l->m_gameState.m_currentProgress);
 }
 
+// inputs are stamped with the same clock the playback reads them with
+static int recFrame(GJBaseGameLayer* l) { return g.inTick ? g.tickFrame : curFrame(l); }
+
 static bool byFrame(MozInput const& a, MozInput const& b) { return a.frame < b.frame; }
+
+static int lastFrame(std::vector<MozInput> const& v) { return v.empty() ? -1 : static_cast<int>(v.back().frame); }
+
+static int reach(std::vector<MozInput> const& v, std::vector<Pt> const& path) {
+    return std::max(lastFrame(v), path.empty() ? -1 : path.back().frame);
+}
+
+// a longer attempt that was lost by dying wins over the current one (not in practice mode)
+static bool useBest(int sl) {
+    auto pl = PlayLayer::get();
+    if (pl && pl->m_isPracticeMode && !g.slot[sl].empty()) return false;
+    return reach(g.best[sl], g.bestPath[sl]) > reach(g.slot[sl], g.path[sl]);
+}
+static std::vector<MozInput> const& kept(int sl) { return useBest(sl) ? g.best[sl] : g.slot[sl]; }
+static std::vector<Pt> const& keptPath(int sl) { return useBest(sl) ? g.bestPath[sl] : g.path[sl]; }
+
+static void keepBest(bool a, bool b) {
+    for (int sl = 0; sl < 2; sl++)
+        if ((sl ? b : a) && useBest(sl)) {
+            g.slot[sl] = g.best[sl];
+            g.path[sl] = g.bestPath[sl];
+        }
+}
+
+static void clearSlot(int sl) {
+    g.slot[sl].clear();
+    g.best[sl].clear();
+    g.path[sl].clear();
+    g.bestPath[sl].clear();
+}
+
+static void clearPaths() {
+    for (int sl = 0; sl < 2; sl++) {
+        g.path[sl].clear();
+        g.bestPath[sl].clear();
+        for (auto& in : g.slot[sl]) in.fix = false;
+    }
+}
 
 static std::vector<MozInput> merged(bool a, bool b) {
     std::vector<MozInput> out;
@@ -237,7 +365,12 @@ static std::filesystem::path macroDir() {
 
 static std::filesystem::path saveMacro(bool a, bool b, std::string const& tag) {
     MozMacro m;
-    m.inputs = merged(a, b);
+    if (a) m.inputs = kept(0);
+    if (b) m.inputs.insert(m.inputs.end(), kept(1).begin(), kept(1).end());
+    std::stable_sort(m.inputs.begin(), m.inputs.end(), byFrame);
+    if (a) m.path[0] = keptPath(0);
+    // outside 2-player levels the second dual icon follows the first one
+    if (b || (a && kept(1).empty())) m.path[1] = keptPath(1);
     if (m.inputs.empty()) { toast("Nothing to save"); return {}; }
     m.gameVersion = GEODE_COMP_GD_VERSION / 10000.f;
     m.framerate = static_cast<float>(macroTps());
@@ -267,15 +400,19 @@ static void loadMacro(std::filesystem::path const& path) {
         stopAnalysis("Analysis stopped");
         // a P1 file only replaces P1, so P1 and P2 files can be loaded and merged
         for (int sl = 0; sl < 2; sl++)
-            if (std::any_of(m.inputs.begin(), m.inputs.end(),
+            if (!m.path[sl].empty() || std::any_of(m.inputs.begin(), m.inputs.end(),
                     [sl](MozInput const& in) { return in.player2 == (sl == 1); }))
-                g.slot[sl].clear();
+                clearSlot(sl);
         double scale = m.framerate > 0.f ? macroTps() / static_cast<double>(m.framerate) : 1.0;
         std::stable_sort(m.inputs.begin(), m.inputs.end(), byFrame);
         for (auto& in : m.inputs) {
             if (in.button < 1 || in.button > 3) continue;
             in.frame = static_cast<uint32_t>(in.frame * scale + .5);
             g.slot[in.player2 ? 1 : 0].push_back(in);
+        }
+        for (int sl = 0; sl < 2; sl++) {
+            for (auto& p : m.path[sl]) p.frame = static_cast<int>(p.frame * scale + .5);
+            if (!m.path[sl].empty()) g.path[sl] = std::move(m.path[sl]);
         }
         g.playSlot[0] = g.playSlot[1] = false;
         g.levelName = m.levelInfo.name;
@@ -308,9 +445,12 @@ static bool startRecord(int slot) {
     if (!pl) return toast("Enter a level first"), false;
     if (slot == 1 && !pl->m_levelSettings->m_twoPlayerMode)
         return toast("P2 needs a 2-player level"), false;
+    if (slot == 1) keepBest(true, false);
     g.mode = Mode::Record;
+    g.simple = false;
     g.recSlot = slot;
-    g.slot[slot].clear();
+    clearSlot(slot);
+    if (!pl->m_levelSettings->m_twoPlayerMode) g.path[1].clear();
     g.slot[slot].reserve(8192); // no reallocation hitches while recording
     g.playSlot[slot] = false;
     g.playSlot[1 - slot] = false; // the other player does nothing while recording
@@ -322,9 +462,26 @@ static bool startRecord(int slot) {
     return true;
 }
 
+static bool startSimple() {
+    stopAnalysis("Analysis stopped");
+    if (!PlayLayer::get()) return toast("Enter a level first"), false;
+    g.mode = Mode::Record;
+    g.simple = true;
+    g.recSlot = 0;
+    g.lead = g.fillP1 = false;
+    for (int sl = 0; sl < 2; sl++) {
+        clearSlot(sl);
+        g.slot[sl].reserve(8192);
+        g.playSlot[sl] = false;
+    }
+    restartLevel();
+    return true;
+}
+
 static bool startPlay(bool a, bool b) {
     stopAnalysis("Analysis stopped");
     if (!PlayLayer::get()) return toast("Enter a level first"), false;
+    keepBest(a || b, b);
     if ((!a || g.slot[0].empty()) && (!b || g.slot[1].empty())) return toast("Macro is empty"), false;
     g.mode = Mode::Play;
     g.playSlot[0] = a;
@@ -334,6 +491,26 @@ static bool startPlay(bool a, bool b) {
     if (g.lead) g.playSlot[0] = true;
     restartLevel();
     return true;
+}
+
+// stopping in the middle of a hold must not leave the icon stuck
+static void stopBot() {
+    stopAnalysis("Analysis stopped");
+    auto pl = PlayLayer::get();
+    if (pl && g.mode == Mode::Play && pl->m_player1 && pl->m_player2) {
+        bool flip = pl->m_levelSettings->m_twoPlayerMode && GameManager::sharedState()->getGameVariable("0010");
+        for (int sl = 0; sl < 2; sl++) {
+            auto p = sl ? pl->m_player2 : pl->m_player1;
+            for (int button = 1; button <= 3; button++)
+                if (p->m_holdingButtons[button]) {
+                    g.injecting = true;
+                    pl->handleButton(false, button, (sl == 0) != flip);
+                    g.injecting = false;
+                }
+        }
+    }
+    g.mode = Mode::Idle;
+    toast("Stopped");
 }
 
 static ccColor3B windowColor(int w) {
@@ -370,6 +547,7 @@ static void startAnalysis() {
     if (!pl) return toast("Enter a level first");
     if (pl->m_isPracticeMode) return toast("Leave practice mode first");
     stopAnalysis("Analysis restarted");
+    keepBest(true, true);
     auto all = merged(true, true);
     std::vector<size_t> clicks;
     for (size_t i = 0; i < all.size(); i++)
@@ -706,8 +884,16 @@ static const Bind BINDS[] = {
     {"Play Full Bot", "k-full"}, {"Stop Bot", "k-stop"}, {"Save Full Bot", "k-save"},
     {"Noclip", "k-noclip"}, {"Hitboxes", "k-hit"}, {"Layout Mode", "k-layout"},
     {"Frame Step", "k-step"}, {"Render", "k-render"}, {"Frame Counter", "k-frames"},
+    {"Frame Advance", "k-frameadv"}, {"Simple Record", "k-srec"}, {"Simple Play", "k-splay"},
 };
-constexpr int BIND_COUNT = 15;
+constexpr int BIND_COUNT = 18;
+constexpr int BIND_PAGES = (BIND_COUNT + 4) / 5;
+// actions that only run once have no Hold type
+static bool canHold(int i) { return i != 8 && i != 13 && i != 14; }
+static bool isHold(int i) {
+    // frame keys repeat while held unless the user picks Toggle
+    return canHold(i) && Mod::get()->getSavedValue<bool>(std::string(BINDS[i].key) + "-hold", i == 12 || i == 15);
+}
 static int s_waiting = -1;                 // action waiting for a key
 static std::function<void()> s_bound;      // redraws the menu after binding
 
@@ -814,12 +1000,25 @@ protected:
     bool start(float w, float h) { return this->initAnchored(w, h, "square02b_001.png"); }
 #endif
     void skin(const char* title, float w, float h) {
+        YELLOW = ACCENTS[std::clamp(Mod::get()->getSavedValue<int>("accent", 0), 0, 4)].color;
         this->setTitle(title, "bigFont.fnt", .6f);
         m_title->setColor(YELLOW);
         m_bgSprite->setVisible(false);
-        auto bg = frame({w, h}, EDGE, DARK, 2.f);
-        bg->setPosition({w / 2, h / 2});
-        m_mainLayer->addChild(bg, -2);
+        CCPoint mid{w / 2, h / 2};
+        auto win = CCDirector::get()->getWinSize();
+        CCSize in{w - 6.f, h - 6.f};
+        if (auto glass = blurred({{(win.width - in.width) / 2, (win.height - in.height) / 2}, in})) {
+            glass->setPosition(mid);
+            m_mainLayer->addChild(glass, -5);
+        }
+        auto rim = box({w, h}, {190, 190, 200}, mid);
+        rim->setOpacity(45);
+        m_mainLayer->addChild(rim, -4);
+        auto tint = box(in, {25, 25, 25}, mid);
+        tint->setOpacity(170);
+        m_mainLayer->addChild(tint, -3);
+        m_mainLayer->addChild(shade({w - 10.f, h - 10.f}, {45, 45, 45, 80}, {0, 0, 0, 120}, mid), -2);
+        m_mainLayer->addChild(shade({w - 16.f, 1.2f}, {255, 255, 255, 110}, {255, 255, 255, 110}, {w / 2, h - 3.5f}), -1);
     }
 };
 
@@ -1006,11 +1205,19 @@ class EditPopup : public MozBase {
 
     void later() { this->scheduleOnce(schedule_selector(EditPopup::rebuild), 0.f); }
 
+    void cut(int from) {
+        for (auto& path : m_macro.path)
+            std::erase_if(path, [from](Pt const& p) { return p.frame >= from; });
+        for (auto& in : m_macro.inputs)
+            if (static_cast<int>(in.frame) >= from) in.fix = false;
+    }
+
     // moves press and release, staying between the neighbouring events
     void move(size_t press, int d) {
         auto& in = m_macro.inputs;
         if (!canShift(in, press, d)) return;
         int release = neighbour(in, press, 1);
+        cut(static_cast<int>(in[press].frame) - 1);
         in[press].frame += d;
         in[press].fix = false;
         if (release >= 0 && !in[release].down) { in[release].frame += d; in[release].fix = false; }
@@ -1027,6 +1234,7 @@ class EditPopup : public MozBase {
         if (moved < static_cast<int>(in[press].frame) || (after >= 0 && moved >= static_cast<int>(in[after].frame))) return;
         in[release].frame = moved;
         in[release].fix = false;
+        cut(std::min(moved, static_cast<int>(in[release].frame) - d) - 1);
         std::stable_sort(in.begin(), in.end(), byFrame);
         later();
     }
@@ -1034,6 +1242,7 @@ class EditPopup : public MozBase {
     void remove(size_t press) {
         auto& in = m_macro.inputs;
         int release = neighbour(in, press, 1);
+        cut(static_cast<int>(in[press].frame) - 1);
         if (release >= 0 && !in[release].down) in.erase(in.begin() + release);
         in.erase(in.begin() + press);
         later();
@@ -1141,13 +1350,14 @@ public:
 protected:
     bool build() override {
         skin("MOZ Unit", UI_W, UI_H);
-        line(m_mainLayer, at(12.f, 171.f), 336.f * KX);
+        line(m_mainLayer, at(12.f, 171.f), 336.f);
         rebuild(0.f);
         return true;
     }
 
     static void line(CCNode* parent, CCPoint pos, float width) {
-        auto l = CCLayerColor::create({70, 70, 70, 255}, width, 1.f);
+        auto l = CCLayerGradient::create({YELLOW.r, YELLOW.g, YELLOW.b, 0}, {YELLOW.r, YELLOW.g, YELLOW.b, 200}, {1.f, 0.f});
+        l->setContentSize({width, 1.2f});
         l->setPosition(pos);
         parent->addChild(l, 1);
     }
@@ -1165,7 +1375,18 @@ protected:
     }
 
     void card(float x, float y, float w, float h) {
-        auto c = frame({w * KX, h * KY}, EDGE, PANEL, 1.f);
+        CCSize size{w, h};
+        CCPoint mid{w / 2, h / 2};
+        auto c = CCNode::create();
+        c->setContentSize(size);
+        c->setAnchorPoint({.5f, .5f});
+        auto rim = box(size, {255, 255, 255}, mid);
+        rim->setOpacity(22);
+        c->addChild(rim);
+        auto fill = box({w - 2.f, h - 2.f}, {0, 0, 0}, mid);
+        fill->setOpacity(95);
+        c->addChild(fill);
+        c->addChild(shade({w - 5.f, h - 5.f}, {255, 255, 255, 10}, {255, 255, 255, 2}, mid));
         c->setPosition(at(x, y));
         m_page->addChild(c, -1);
     }
@@ -1174,6 +1395,8 @@ protected:
                 ccColor3B edge = EDGE, ccColor3B fill = BUTTON, ccColor3B textColor = {255, 255, 255}) {
         CCSize size{w * KX, 19.f * KY};
         auto node = frame(size, edge, fill, 1.f);
+        node->addChild(shade({size.width - 4.f, size.height - 4.f}, {255, 255, 255, 24}, {0, 0, 0, 45},
+            {size.width / 2, size.height / 2}));
         auto l = CCLabelBMFont::create(text, "bigFont.fnt");
         l->setPosition({size.width / 2, size.height / 2 + 1.f});
         l->limitLabelWidth(size.width - 10.f, .4f, .1f);
@@ -1198,6 +1421,10 @@ protected:
     void refresh() { this->scheduleOnce(schedule_selector(MozPopup::rebuild), 0.f); }
 
     void close() { this->onClose(nullptr); }
+
+public:
+    void shut() { this->onClose(nullptr); }
+protected:
 
     void rebuild(float) {
         if (m_page) m_page->removeFromParent();
@@ -1233,12 +1460,17 @@ protected:
         s_bound = [self = Ref(this)] { if (self->getParent()) self->refresh(); };
         for (int row = 0; row < 5; row++) {
             int i = m_keyPage * 5 + row;
+            if (i >= BIND_COUNT) break;
             float y = 157.f - row * 24.f;
             card(180.f, y, 336.f, 22.f);
             label(BINDS[i].name, 90.f, y, .34f, {255, 255, 255}, 140.f);
             auto text = s_waiting == i ? std::string("Press a key...") : keyName(saved(BINDS[i].key, 0));
-            button(text.c_str(), 270.f, y, 130.f, [this, i] { s_waiting = i; refresh(); },
+            button(text.c_str(), 230.f, y, 108.f, [this, i] { s_waiting = i; refresh(); },
                 s_waiting == i ? YELLOW : EDGE);
+            if (canHold(i)) button(isHold(i) ? "Hold" : "Toggle", 315.f, y, 52.f, [this, i] {
+                Mod::get()->setSavedValue<bool>(std::string(BINDS[i].key) + "-hold", !isHold(i));
+                refresh();
+            }, isHold(i) ? YELLOW : EDGE);
         }
         int v = saved("hack-speed", 50);
         label(fmt::format("Speedhack x{}", v / 100.f), 90.f, 36.f, .34f, YELLOW, 140.f);
@@ -1249,9 +1481,9 @@ protected:
                 refresh();
             }, YELLOW);
         }
-        button("<", 140.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + 2) % 3; refresh(); });
-        label(fmt::format("{} / 3", m_keyPage + 1), 180.f, 14.f, .3f, GREY);
-        button(">", 220.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + 1) % 3; refresh(); });
+        button("<", 140.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + BIND_PAGES - 1) % BIND_PAGES; refresh(); });
+        label(fmt::format("{} / {}", m_keyPage + 1, BIND_PAGES), 180.f, 14.f, .3f, GREY);
+        button(">", 220.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + 1) % BIND_PAGES; refresh(); });
         label("Esc = clear", 310.f, 14.f, .26f, GREY, 80.f);
 #else
         label("Keybinds are for PC", 180.f, 100.f, .45f, GREY);
@@ -1281,30 +1513,45 @@ protected:
         label("No UI, with level song", 180.f, 62.f, .3f, GREY);
     }
 
+    bool m_simple = false;
+
+    void simpleView() {
+        card(180.f, 100.f, 336.f, 128.f);
+        label(fmt::format("Simple Macro: {} inputs", kept(0).size() + kept(1).size()), 180.f, 148.f, .36f, YELLOW);
+        label("No player selection, records what you play", 180.f, 130.f, .27f, GREY);
+        button("Record", 98.f, 101.f, 150.f, [this] { if (startSimple()) close(); }, RED);
+        button("Play", 262.f, 101.f, 150.f, [this] { if (startPlay(true, true)) close(); }, YELLOW);
+        button("Save", 98.f, 70.f, 150.f, [] {
+            auto path = saveMacro(true, true, "FINAL");
+            if (!path.empty()) EditPopup::open(path, nullptr);
+        });
+        button("Stop", 262.f, 70.f, 150.f, [] { stopBot(); });
+        button("< Player Macro", 180.f, 20.f, 140.f, [this] { m_simple = false; refresh(); });
+    }
+
     void macroTab() {
+        if (m_simple) return simpleView();
+        button("Simple Macro", 310.f, 150.f, 66.f, [this] { m_simple = true; refresh(); }, YELLOW);
         bool two = PlayLayer::get() && PlayLayer::get()->m_levelSettings->m_twoPlayerMode;
         int s = m_player;
         card(180.f, 112.f, 336.f, 104.f);
+
         for (int i = 0; i < 2; i++) {
             bool on = s == i;
-            button(i ? "P2" : "P1", 145.f + i * 70.f, 150.f, 64.f, [this, i] { m_player = i; refresh(); },
+            button(i ? "P2" : "P1", 120.f + i * 70.f, 150.f, 64.f, [this, i] { m_player = i; refresh(); },
                 on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : GREY);
         }
-        label(fmt::format("{} inputs{}", g.slot[s].size(), s && !two ? " (needs 2-player)" : ""), 180.f, 128.f, .3f, GREY);
+        label(fmt::format("{} inputs{}", kept(s).size(), s && !two ? " (needs 2-player)" : ""), 180.f, 128.f, .3f, GREY);
         button("Record", 98.f, 101.f, 150.f, [this, s] { if (startRecord(s)) close(); }, RED);
         button("Play", 262.f, 101.f, 150.f, [this, s] { if (startPlay(s == 0, s == 1)) close(); }, YELLOW);
         button("Save", 98.f, 75.f, 150.f, [s] {
             auto path = saveMacro(s == 0, s == 1, s ? "P2" : "P1");
             if (!path.empty()) EditPopup::open(path, nullptr);
         });
-        button("Stop", 262.f, 75.f, 150.f, [] {
-            stopAnalysis("Analysis stopped");
-            g.mode = Mode::Idle;
-            toast("Stopped");
-        });
+        button("Stop", 262.f, 75.f, 150.f, [] { stopBot(); });
         button("Play Both", 66.f, 30.f, 104.f, [this] { if (startPlay(true, true)) close(); });
         button("Merge+Save", 180.f, 30.f, 104.f, [] {
-            if (g.slot[0].empty() || g.slot[1].empty()) return toast("Record P1 and P2 first");
+            if (kept(0).empty() || kept(1).empty()) return toast("Record P1 and P2 first");
             auto path = saveMacro(true, true, "FINAL");
             if (!path.empty()) EditPopup::open(path, nullptr);
         });
@@ -1349,6 +1596,18 @@ protected:
             "It is the MOZ item in the editor orb tab. Cube: jumps on touch. Wave: toggles hold at the middle. Other shapes: fly the way the orb points until you click.");
         toggle("Sync Speedhack", "musicsync", 95.f, 36.f, false,
             "Follows the speed of another speedhack mod with the music pitch. Turn it off if that mod already does this.");
+        bool fix = Mod::get()->getSavedValue<bool>("framefix", true);
+        button(fix ? "Frame Fix: ON" : "Frame Fix: OFF", 95.f, 10.f, 162.f, [this, fix] {
+            Mod::get()->setSavedValue<bool>("framefix", !fix);
+            refresh();
+        }, fix ? YELLOW : EDGE);
+        int accent = std::clamp(saved("accent", 0), 0, 4);
+        button(fmt::format("Theme: {}", ACCENTS[accent].name).c_str(), 265.f, 10.f, 162.f, [this, accent] {
+            store("accent", (accent + 1) % 5);
+            YELLOW = ACCENTS[(accent + 1) % 5].color;
+            m_title->setColor(YELLOW);
+            refresh();
+        }, YELLOW);
     }
 
     void superTab() {
@@ -1424,7 +1683,11 @@ protected:
         button("Show Players 2s", 180.f, 52.f, 160.f, [this] { close(); markPlayers(); });
         button("Swap P1 / P2", 180.f, 30.f, 160.f, [this] {
             stopAnalysis("Analysis stopped");
+            keepBest(true, true);
+            g.best[0].clear();
+            g.best[1].clear();
             std::swap(g.slot[0], g.slot[1]);
+            clearPaths();
             for (int s = 0; s < 2; s++)
                 for (auto& in : g.slot[s]) {
                     in.player2 = s == 1;
@@ -1520,44 +1783,78 @@ static void openMoz() {
 }
 
 #ifdef GEODE_IS_WINDOWS
-static void toggleOpt(const char* key, const char* name) {
-    bool on = !opt(key);
+static void setOpt(const char* key, const char* name, bool on) {
     Mod::get()->setSavedValue<bool>(key, on);
     toast(fmt::format("{}: {}", name, on ? "ON" : "OFF"));
 }
 
-static void runBind(int id) {
+// down = false only arrives for Hold binds
+static void runBind(int id, bool down) {
     auto pl = PlayLayer::get();
+    bool hold = isHold(id);
     if (id == 0) {
+        auto scene = CCDirector::get()->getRunningScene();
+        auto open = scene ? scene->getChildByType<MozPopup>(0) : nullptr;
+        if (open && (!down || !hold)) return open->shut();
+        if (!down) return;
         if (pl && !pl->m_isPaused) pl->pauseGame(false);
         return openMoz();
     }
     if (!pl) return;
+    auto flip = [&](const char* key, const char* name) { setOpt(key, name, hold ? down : !opt(key)); };
+    auto bot = [&](auto start) {
+        if (down) start();
+        else stopBot();
+    };
     switch (id) {
         case 1: {
             float v = saved("hack-speed", 50) / 100.f;
-            g.speed = g.speed == 1.f ? v : 1.f;
+            g.speed = (hold ? down : g.speed == 1.f) ? v : 1.f;
             toast(fmt::format("Speed x{}", g.speed));
             break;
         }
-        case 2: startRecord(0); break;
-        case 3: startRecord(1); break;
-        case 4: startPlay(true, false); break;
-        case 5: startPlay(false, true); break;
-        case 6: startPlay(true, true); break;
-        case 7: stopAnalysis("Analysis stopped"); finishRender("Render saved"); g.mode = Mode::Idle; toast("Stopped"); break;
+        case 2: bot([] { startRecord(0); }); break;
+        case 3: bot([] { startRecord(1); }); break;
+        case 4: bot([] { startPlay(true, false); }); break;
+        case 5: bot([] { startPlay(false, true); }); break;
+        case 6: bot([] { startPlay(true, true); }); break;
+        case 7: if (down) { finishRender("Render saved"); stopBot(); } break;
         case 8: saveMacro(true, true, "FINAL"); break;
-        case 9: toggleOpt("noclip-all", "Noclip"); break;
-        case 10: toggleOpt("hitboxes", "Hitboxes"); break;
-        case 11: toggleOpt("layout", "Layout (restart level)"); break;
-        case 12: g.stepOnce = true; break;
+        case 9: flip("noclip-all", "Noclip"); break;
+        case 10: flip("hitboxes", "Hitboxes"); break;
+        case 11: flip("layout", "Layout (restart level)"); break;
+        case 12:
+        case 15:
+            // Frame Advance in Toggle type only freezes / unfreezes the level
+            if (id == 15 && !hold) { flip("frameadv", "Frame Advance"); break; }
+            if (down) {
+                if (id == 15 && !opt("frameadv")) setOpt("frameadv", "Frame Advance", true);
+                g.stepOnce = true;
+                if (hold) { g.stepKey++; g.stepWait = .25f; }
+            } else if (g.stepKey > 0) g.stepKey--;
+            break;
         case 13: startRender(); break;
         case 14: startAnalysis(); break;
+        case 16: bot([] { startSimple(); }); break;
+        case 17: bot([] { startPlay(true, true); }); break;
     }
 }
 
+// key that is down for each action, so a release is matched even after a rebind
+static std::map<int, int> s_down;
+
 static bool handleKey(int key, bool down, bool repeat) {
-    if (!down || repeat || key <= 0) return false;
+    if (key <= 0) return false;
+    if (!down) {
+        auto it = s_down.find(key);
+        if (it != s_down.end()) {
+            int id = it->second;
+            s_down.erase(it);
+            runBind(id, false);
+        }
+        return false; // the game must see releases too
+    }
+    if (repeat) return s_down.contains(key);
     if (s_waiting >= 0) {
         // Escape clears the bind
         store(BINDS[s_waiting].key, key == static_cast<int>(KEY_Escape) ? 0 : key);
@@ -1566,11 +1863,14 @@ static bool handleKey(int key, bool down, bool repeat) {
         return true;
     }
     auto scene = CCDirector::get()->getRunningScene();
-    if (!scene || scene->getChildByType<FLAlertLayer>(0)) return false; // a window is open
-    if (!PlayLayer::get() && !scene->getChildByType<MenuLayer>(0)) return false;
+    if (!scene || scene->getChildByType<EditPopup>(0)) return false; // typing a name
+    bool playing = PlayLayer::get() != nullptr;
     for (int i = 0; i < BIND_COUNT; i++)
         if (saved(BINDS[i].key, 0) == key) {
-            runBind(i);
+            // outside a level only the menu key, so search boxes keep working
+            if (!playing && i != 0) return false;
+            if (isHold(i)) s_down[key] = i;
+            runBind(i, true);
             return true;
         }
     return false;
@@ -1579,7 +1879,8 @@ static bool handleKey(int key, bool down, bool repeat) {
 #if GEODE_COMP_GD_VERSION >= 22090
 $execute {
     KeyboardInputEvent().listen([](KeyboardInputData& data) {
-        return handleKey(static_cast<int>(data.key), data.action == KeyboardInputData::Action::Press, false);
+        return handleKey(static_cast<int>(data.key), data.action != KeyboardInputData::Action::Release,
+            data.action == KeyboardInputData::Action::Repeat);
     }).leak();
 }
 #else
@@ -1624,7 +1925,7 @@ static void addMozButton(CCNode* layer, char const* menuID) {
 // the slot the bot is not using in a 2-player level (-1 = none)
 static int unusedSlot(GJBaseGameLayer* l) {
     // one player on screen: it is never hidden or protected
-    if (g.mode == Mode::Idle || !l->m_levelSettings->m_twoPlayerMode || !l->m_gameState.m_isDualMode) return -1;
+    if (g.mode == Mode::Idle || (g.mode == Mode::Record && g.simple) || !l->m_levelSettings->m_twoPlayerMode || !l->m_gameState.m_isDualMode) return -1;
     if (g.mode == Mode::Record) return 1 - g.recSlot;
     if (g.lead) return 0;
     if (!Mod::get()->getSavedValue<bool>("noclip", true)) return -1;
@@ -1680,6 +1981,11 @@ class $modify(CCScheduler) {
     void update(float dt) {
         auto pl = PlayLayer::get();
         bool running = pl && !pl->m_isPaused;
+        if (!running) g.stepKey = 0;
+        else if (g.stepKey > 0 && (g.stepWait -= std::min(dt, .1f)) <= 0.f) {
+            g.stepOnce = true; // one frame per rendered frame while held
+            g.stepWait = 1.f / 30.f;
+        }
         // music follows the speed; only touched when it has to change
         static float applied = 1.f;
         static float external = 1.f;
@@ -1757,6 +2063,11 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         if (down) g.presses.push_back(curFrame(this));
     }
 
+    // the game swaps the two sides itself when this option is on
+    bool flipped() {
+        return m_levelSettings->m_twoPlayerMode && GameManager::sharedState()->getGameVariable("0010");
+    }
+
     void handleButton(bool down, int button, bool isPlayer1) {
         auto pl = PlayLayer::get();
         if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.injecting || g.resetting) {
@@ -1767,25 +2078,45 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 
         // until the split, every click belongs to the only player (P1)
         bool two = m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode;
-        if (g.mode == Mode::Record && two) {
+        // Scarlet Utils (Maintain Gravity) re-sends clicks every tick from the key each
+        // side is holding, so with it installed every side stays with its own player
+        static bool const scarlet = Loader::get()->isModLoaded("scarlet.utils");
+        if (g.mode == Mode::Record && two && !g.simple && !scarlet) {
+            // either side's key plays the recorded player. The newest press owns the button,
+            // so a press or release sent by another mod can never lock the input
             if (button >= 0 && button < 4) {
                 int side = isPlayer1 ? 0 : 1;
-                if (g.source[button] >= 0 && g.source[button] != side) return;
-                g.source[button] = down ? side : -1;
+                auto target = g.recSlot ? m_player2 : m_player1;
+                if (down) {
+                    g.source[button] = side;
+                    if (target && target->m_holdingButtons[button]) return;
+                } else {
+                    if (g.source[button] >= 0 && g.source[button] != side) return;
+                    g.source[button] = -1;
+                }
             }
-            isPlayer1 = g.recSlot == 0;
+            isPlayer1 = (g.recSlot == 0) != this->flipped();
         }
-        int slot = (two && !isPlayer1) ? 1 : 0;
+        int slot = (two && isPlayer1 == this->flipped()) ? 1 : 0;
 
         if (button == 1 && !g.autoInput) g.held = down;
-        if (down) g.lastClick = curFrame(this);
+        if (down) g.lastClick = recFrame(this);
         if (down && !g.autoInput) s_orb.glide[slot].on = false; // a click ends the flight
 
         // ignore real input for a player the macro controls
         if (g.mode != Mode::Idle && g.playSlot[slot]) return;
 
-        if (g.mode == Mode::Record && (slot == g.recSlot || (g.fillP1 && slot == 0))) {
-            MozInput in(curFrame(this), button, slot == 1, down);
+        bool record = g.mode == Mode::Record && (g.simple || slot == g.recSlot || (g.fillP1 && slot == 0));
+        if (record) {
+            // a repeated press or release (other mods re-send them) is not a new input
+            for (auto it = g.slot[slot].rbegin(); it != g.slot[slot].rend(); ++it)
+                if (it->button == button) {
+                    record = it->down != down;
+                    break;
+                }
+        }
+        if (record) {
+            MozInput in(recFrame(this), button, slot == 1, down);
             if (auto p = slot ? m_player2 : m_player1) {
                 in.fix = true;
                 in.x = p->m_position.x;
@@ -1813,14 +2144,14 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             auto const& in = g.queue[g.next++];
             if (g.lead && !in.player2 && m_gameState.m_isDualMode) continue;
             auto p = in.player2 ? m_player2 : m_player1;
-            if (in.fix && p && offset == 0 && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
+            if (in.fix && p && !p->m_isDead && offset == 0 && (!in.player2 || m_gameState.m_isDualMode) && closeTo(p, in.x, in.y) && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
                 p->m_position = CCPoint{in.x, in.y};
                 p->setPosition(CCPoint{in.x, in.y});
                 p->m_yVelocity = in.vel;
             }
             if (an.on && an.phase == 0 && p && g.next - 1 == an.clicks[an.i]) an.pos = p->m_position;
             g.injecting = true;
-            this->handleButton(in.down, in.button, !in.player2);
+            this->handleButton(in.down, in.button, in.player2 == this->flipped());
             g.injecting = false;
         }
     }
@@ -1886,7 +2217,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             } else if (p->m_isDart) {
                 s_orb.holding[side] = !(s_orb.holding[side] || p->m_holdingButtons[1]);
                 g.injecting = true;
-                this->handleButton(s_orb.holding[side], 1, side == 0);
+                this->handleButton(s_orb.holding[side], 1, (side == 0) != this->flipped());
                 g.injecting = false;
             } else {
                 float angle = std::clamp(-orb->getRotation(), -70.f, 70.f) * 3.14159265f / 180.f;
@@ -1909,6 +2240,33 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         if (m_gameState.m_isDualMode) this->orbTick(m_player2, 1);
     }
 
+    void framePath() {
+        auto pl = PlayLayer::get();
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.mode == Mode::Idle || an.on) return;
+        bool two = m_levelSettings->m_twoPlayerMode;
+        int frame = g.tickFrame;
+        for (int sl = 0; sl < 2; sl++) {
+            if (sl == 1 && !m_gameState.m_isDualMode) continue;
+            int own = two ? sl : 0; // the slot whose clicks move this icon
+            auto p = sl ? m_player2 : m_player1;
+            if (!p || p->m_isDead) continue;
+            auto& path = g.path[sl];
+            if (g.mode == Mode::Record) {
+                if (!g.simple && own != g.recSlot && !(g.fillP1 && own == 0)) continue;
+                Pt now{frame, p->m_position.x, p->m_position.y, p->m_yVelocity};
+                if (!path.empty() && path.back().frame == frame) path.back() = now;
+                else if (path.empty() || path.back().frame < frame) path.push_back(now);
+            } else if (g.playSlot[own] && frameOffset() == 0 && Mod::get()->getSavedValue<bool>("framefix", true)) {
+                auto it = std::lower_bound(path.begin(), path.end(), frame,
+                    [](Pt const& a, int f) { return a.frame < f; });
+                if (it == path.end() || it->frame != frame || !closeTo(p, it->x, it->y)) continue;
+                p->m_position = CCPoint{it->x, it->y};
+                p->setPosition(CCPoint{it->x, it->y});
+                p->m_yVelocity = it->vel;
+            }
+        }
+    }
+
     void playerTouchedRing(PlayerObject* player, RingObject* object) {
         if (isMozOrb(object)) return; // never behaves as a normal dash orb
         if (opt("padfreeze") && stacked(object)) return;
@@ -1920,7 +2278,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         if (pl && static_cast<GJBaseGameLayer*>(pl) == this && opt("frameadv")) {
             if (!g.stepOnce) return;
             g.stepOnce = false;
-            dt = 1.01f / 240.f;
+            dt = 1.01f / static_cast<float>(macroTps());
         }
         GJBaseGameLayer::update(dt);
     }
@@ -1929,18 +2287,35 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         this->autoClick();
         this->playDue();
+        g.tickFrame = curFrame(this);
+        g.inTick = true;
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+        g.inTick = false;
         this->mozOrbs();
+        if (!isHalfTick) this->framePath();
     }
 #else
     void processCommands(float dt) {
         this->autoClick();
         this->playDue();
+        g.tickFrame = curFrame(this);
+        g.inTick = true;
         GJBaseGameLayer::processCommands(dt);
+        g.inTick = false;
         this->mozOrbs();
+        this->framePath();
     }
 #endif
 };
+
+// on PC a click on screen is also a jump, so frames are stepped with the keybind only
+static bool stepButton() {
+#ifdef GEODE_IS_WINDOWS
+    return false;
+#else
+    return opt("frameadv");
+#endif
+}
 
 class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
@@ -2139,8 +2514,8 @@ class $modify(MozPlayLayer, PlayLayer) {
         int id = level->m_levelID.value();
         // a loaded macro (same id) stays; another level starts clean
         if (g.levelID != id && !g.loaded) {
-            g.slot[0].clear();
-            g.slot[1].clear();
+            clearSlot(0);
+            clearSlot(1);
         }
         g.levelID = id;
         g.levelName = std::string(level->m_levelName);
@@ -2148,6 +2523,8 @@ class $modify(MozPlayLayer, PlayLayer) {
         g.mode = Mode::Idle;
         g.death.clear();
         g.held = false;
+        g.inTick = false;
+        g.stepKey = 0;
         s_bluePads.clear();
         s_blueOrbs.clear();
         s_touching.clear();
@@ -2219,11 +2596,12 @@ class $modify(MozPlayLayer, PlayLayer) {
         auto menu = CCMenu::create();
         menu->setPosition({0.f, 0.f});
         auto spr = ButtonSprite::create("STEP", "bigFont.fnt", "GJ_button_02.png", .8f);
-        spr->setScale(.7f);
+        spr->setScale(.42f);
+        spr->setOpacity(180);
         auto item = CCMenuItemExt::createSpriteExtra(spr, [](CCMenuItemSpriteExtra*) { g.stepOnce = true; });
-        item->setPosition({40.f, CCDirector::get()->getWinSize().height * .65f});
+        item->setPosition({30.f, 44.f});
         menu->addChild(item);
-        menu->setVisible(opt("frameadv"));
+        menu->setVisible(stepButton());
         m_uiLayer->addChild(menu, 100);
         m_fields->step = menu;
         return true;
@@ -2239,7 +2617,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (an.on) text = fmt::format("ANALYZING {}/{}", an.i + 1, an.clicks.size());
         if (g.mode != Mode::Record && opt("deathinfo") && !g.death.empty()) text += "  " + g.death;
         if (m_fields->hud) m_fields->hud->setString(text.c_str());
-        if (m_fields->step) m_fields->step->setVisible(opt("frameadv"));
+        if (m_fields->step) m_fields->step->setVisible(stepButton());
     }
 
     CheckpointObject* createCheckpoint() {
@@ -2389,27 +2767,39 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (g.mode == Mode::Idle) return;
 
         int frame = m_checkpointArray && m_checkpointArray->count() ? curFrame(this) : 0;
-        if (g.mode == Mode::Record && g.fillP1)
-            std::erase_if(g.slot[0], [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
-        if (g.mode == Mode::Record) {
-            auto& s = g.slot[g.recSlot];
-            std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
-            // release anything still held at the checkpoint
-            std::unordered_map<int, bool> held;
-            for (auto const& in : s) held[in.button] = in.down;
-            for (auto [button, down] : held)
-                if (down) s.emplace_back(frame, button, g.recSlot == 1, false);
-        }
-        if (g.mode == Mode::Record) {
-            // record buttons the game still holds after the respawn
-            auto p = g.recSlot ? m_player2 : m_player1;
-            if (frame > 0 && p) {
-                for (int button = 1; button <= 3; button++) {
-                    if (p->m_holdingButtons[button])
-                        g.slot[g.recSlot].emplace_back(frame, button, g.recSlot == 1, true);
+        if (g.mode == Mode::Record && frame == 0)
+            for (int sl = 0; sl < 2; sl++) {
+                bool mine = g.simple || sl == g.recSlot || (sl == 1 && !m_levelSettings->m_twoPlayerMode);
+                if (mine && reach(g.slot[sl], g.path[sl]) > reach(g.best[sl], g.bestPath[sl])) {
+                    g.best[sl] = g.slot[sl];
+                    g.bestPath[sl] = g.path[sl];
                 }
             }
-        }
+        if (g.mode == Mode::Record)
+            for (int sl = 0; sl < 2; sl++) {
+                int own = m_levelSettings->m_twoPlayerMode ? sl : 0;
+                if (g.simple || own == g.recSlot || (g.fillP1 && own == 0))
+                    std::erase_if(g.path[sl], [frame](Pt const& p) { return p.frame >= frame; });
+            }
+        if (g.mode == Mode::Record && g.fillP1)
+            std::erase_if(g.slot[0], [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
+        if (g.mode == Mode::Record)
+            for (int sl = 0; sl < 2; sl++) {
+                if (!g.simple && sl != g.recSlot) continue;
+                auto& s = g.slot[sl];
+                std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
+                // release anything still held at the checkpoint
+                std::unordered_map<int, bool> held;
+                for (auto const& in : s) held[in.button] = in.down;
+                for (auto [button, down] : held)
+                    if (down) s.emplace_back(frame, button, sl == 1, false);
+                // record buttons the game still holds after the respawn
+                auto p = sl ? m_player2 : m_player1;
+                if (frame > 0 && p && (sl == 0 || m_gameState.m_isDualMode))
+                    for (int button = 1; button <= 3; button++)
+                        if (p->m_holdingButtons[button])
+                            s.emplace_back(frame, button, sl == 1, true);
+            }
         g.queue = merged(g.playSlot[0], g.playSlot[1]);
         g.next = 0;
         if (an.on) {
@@ -2424,7 +2814,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         for (auto const& [key, pressed] : down) {
             if (!pressed) continue;
             g.injecting = true;
-            this->handleButton(true, key.second, !key.first);
+            this->handleButton(true, key.second, key.first == (m_levelSettings->m_twoPlayerMode && GameManager::sharedState()->getGameVariable("0010")));
             g.injecting = false;
         }
     }
@@ -2432,9 +2822,15 @@ class $modify(MozPlayLayer, PlayLayer) {
     void levelComplete() {
         stopAnalysis("Level ended, analysis stopped");
         if (g.mode == Mode::Record) {
-            toast(fmt::format("P{} recorded", g.recSlot + 1));
-            if (Mod::get()->getSavedValue<bool>("autosave", true))
-                saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
+            for (int sl = 0; sl < 2; sl++) {
+                g.best[sl].clear();
+                g.bestPath[sl].clear();
+            }
+            toast(g.simple ? std::string("Macro recorded") : fmt::format("P{} recorded", g.recSlot + 1));
+            if (Mod::get()->getSavedValue<bool>("autosave", true)) {
+                if (g.simple) saveMacro(true, true, "FINAL");
+                else saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
+            }
         }
         if (rd.on) rd.tail = 3.f; // keep the end screen in the video
         g.mode = Mode::Idle;
