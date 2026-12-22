@@ -1162,11 +1162,11 @@ static void fillModPage(CCNode* scene) {
             // the row's title is next to the value, one or two levels up
             CCNode* row = label->getParent();
             for (int up = 0; up < 2 && row; up++, row = row->getParent()) {
-                std::vector<CCLabelBMFont*> near;
-                collectLabels(row, near);
+                std::vector<CCLabelBMFont*> around;
+                collectLabels(row, around);
                 char const* key = nullptr;
                 int titles = 0;
-                for (auto l : near) {
+                for (auto l : around) {
                     std::string_view t = l->getString();
                     if (t.starts_with("Downloads")) key = "stat-downloads", titles++;
                     else if (t.starts_with("Released")) key = "stat-released", titles++;
