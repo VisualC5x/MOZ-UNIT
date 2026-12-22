@@ -111,7 +111,7 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --clobber
           else
-            gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes "Version $TAG is here" --latest
+            gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md --latest
           fi
       - name: Update README
         run: |

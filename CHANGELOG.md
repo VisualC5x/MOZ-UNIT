@@ -1,19 +1,35 @@
-# Playback and music
-- Record and Play always start from the beginning of the level
-- Frame Advance steps exactly one frame and pauses the music
-- The song is kept in sync while the bot records or plays
+# MOZ Unit changelog
 
-# Latest fixes
-- Recorded inputs are copied at every checkpoint, so none get lost
+## Latest
+
+### Recording
+- Practice mode no longer loses the inputs from the start of the level
+- Inputs are copied at every checkpoint and restored exactly on respawn
 - No more extra release/press pairs after a respawn
-- Shorter update popup, checked automatically on the main menu
-- Each build has its own version tag
+- Player speed and ground state are restored at checkpoints
+- The menu shows the input count of the run being recorded
 
-# v1.8.1
-- Fixed practice mode recording losing the start of the level
-- Exact player state is restored on checkpoint respawn
-- Fixed menu icons changing size and jumping
+### Playback
+- Record and Play always begin at the start of the level
+- Playback no longer places checkpoints, including Auto Checkpoint
+- Frame Advance steps one frame at a time and pauses the music
+- The song is re-synced while recording or playing (not in Practice, StartPos, platformer or levels with song / time warp triggers)
+
+### Updates
+- The popup only says which version arrived
+- Checked on the main menu at start and every 3 minutes
+- Uses version.txt first, so the GitHub API limit matters less; errors show a code
+- Tells you if you already have or already installed the version
+- Every build has its own version tag
+
+### Android
+- Video render is turned off, and the FFmpeg API mod is no longer needed
+
+### Look
 - Brighter banana yellow theme
+- Fixed menu buttons changing size and jumping
+
+---
 
 ## What's New in v1.8
 
