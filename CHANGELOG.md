@@ -1,12 +1,31 @@
-## ✨ MOZ Unit
+## What's New
 
-🎬 رندر ویدیو بدون UI (فقط 2.208)
-⌨️ کیبایند برای همه‌ی قابلیت‌ها (ویندوز 2.207 و 2.208)
-🧱 Layout Mode کامل‌تر
-🖤 منوی مشکی و جمع‌وجور
-🔄 آپدیت خودکار از داخل مود
+### Added
+- Render tab: export your bot as an MP4 video without game UI (2.208, requires FFmpeg API)
+- Keys tab: custom keybinds for bot and tool actions (Windows, 2.207 and 2.208)
+- Show Players button that marks P1 and P2 for 2 seconds
+- In-game update checker and one-click update
+- 2.209 build
 
-**فایل‌ها**
-- 2.207 = GD 2.2074
-- 2.208 = GD 2.2081
-- 2.209 = GD 2.2091
+### Changed
+- Smaller, black menu layout
+- One Record and one Play button with a P1 / P2 selector
+- Only the recorded player is active while recording
+- Layout Mode removes decoration and no-touch objects and uses a flat background and ground
+
+### Fixed
+- Menu buttons drawn outside the window
+- Frame Counter not returning results
+- Build errors on Windows and Android
+
+### Not available on 2.209 yet
+- Video rendering, keybinds and StartPos Switch
+
+### Downloads
+Each file supports both Windows and Android (64-bit).
+| File | Geometry Dash |
+| --- | --- |
+| LNTB017.MOZ-UNIT.2.207.geode | 2.2074 |
+| LNTB017.MOZ-UNIT.2.208.geode | 2.2081 |
+| LNTB017.MOZ-UNIT.2.209.geode | 2.2091 |
+| MOZ-UNIT.ALL.zip | All three files in one archive |

@@ -5,19 +5,13 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  actions: write
 env:
   TAG: v1.6.${{ github.run_number }}
   GH_TOKEN: ${{ github.token }}
   GH_REPO: ${{ github.repository }}
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md
-
   build:
-    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -40,25 +34,24 @@ jobs:
           combine: true
           bindings-ref: ${{ matrix.gd == '2074' && '262722335fa38846bd3df71ea6cad2d615534b6e' || matrix.gd == '2081' && '7431f0cf02fac40e6fa04faf30a7e248a6fee60d' || 'main' }}
           configure-args: -DSKIP_BUILDING_CODEGEN=OFF
-      - name: Send to the draft release
+      # passed to the release job through the cache: no artifacts, nothing in the release
+      - name: Keep this platform
         shell: bash
         run: |
+          mkdir part
           out="$(cygpath -u '${{ steps.build.outputs.build-output }}' 2>/dev/null || echo '${{ steps.build.outputs.build-output }}')"
-          cp "$out"/*.geode part-${{ matrix.gd }}-${{ matrix.target }}.geode
-          gh release upload "$TAG" part-${{ matrix.gd }}-${{ matrix.target }}.geode --clobber
+          cp "$out"/*.geode part/${{ matrix.gd }}-${{ matrix.target }}.geode
+      - uses: actions/cache/save@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-${{ matrix.gd }}-${{ matrix.target }}
+          enableCrossOsArchive: true
 
-  merge:
+  release:
     needs: build
-    if: ${{ !cancelled() }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { gd: '2074', name: '2.207' }
-          - { gd: '2081', name: '2.208' }
-          - { gd: '2091', name: '2.209' }
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: robinraju/release-downloader@v1.13
         with:
           repository: geode-sdk/cli
@@ -66,25 +59,56 @@ jobs:
           fileName: "*-linux.zip"
           extract: true
           out-file-path: cli
-      - name: Merge Windows + Android
+      - uses: actions/cache/restore@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-2074-Win64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-2074-Android64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-2081-Win64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-2081-Android64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-2091-Win64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - uses: actions/cache/restore@v4
+        with:
+          path: part
+          key: part-${{ github.run_id }}-2091-Android64
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Package and publish
         run: |
           chmod +x cli/geode
-          gh release download "$TAG" --pattern "part-${{ matrix.gd }}-Win64.geode" --pattern "part-${{ matrix.gd }}-Android64.geode"
-          cli/geode package merge part-${{ matrix.gd }}-Win64.geode part-${{ matrix.gd }}-Android64.geode
-          out="LNTB017.MOZ-UNIT.${{ matrix.name }}.geode"
-          cp part-${{ matrix.gd }}-Win64.geode "$out"
-          gh release upload "$TAG" "$out" --clobber
-
-  publish:
-    needs: [prepare, merge]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Remove parts and publish
-        run: |
-          for a in $(gh release view "$TAG" --json assets -q '.assets[].name' | grep '^part-' || true); do
-            gh release delete-asset "$TAG" "$a" -y
+          mkdir out
+          for pair in 2074:2.207 2081:2.208 2091:2.209; do
+            gd="${pair%:*}"
+            cli/geode package merge "part/$gd-Win64.geode" "part/$gd-Android64.geode"
+            cp "part/$gd-Win64.geode" "out/LNTB017.MOZ-UNIT.${pair#*:}.geode"
           done
-          count=$(gh release view "$TAG" --json assets -q '.assets | length')
-          if [ "$count" -eq 0 ]; then gh release delete "$TAG" -y; exit 1; fi
-          gh release edit "$TAG" --draft=false --latest
+          (cd out && zip ../MOZ-UNIT.ALL.zip *.geode)
+          gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md --latest
+      - name: Delete temporary cache
+        continue-on-error: true
+        run: |
+          for gd in 2074 2081 2091; do
+            for t in Win64 Android64; do gh cache delete "part-${{ github.run_id }}-$gd-$t"; done
+          done

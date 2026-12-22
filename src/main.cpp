@@ -32,7 +32,7 @@ using namespace geode::prelude;
 #if GEODE_COMP_GD_VERSION >= 22090
 #include <asp/fs/std.hpp>
 static auto toGeode(std::filesystem::path const& p) { return asp::fs::Path::fromStdPath(p); }
-static std::filesystem::path toStd(asp::fs::Path const& p) { return p.toStdPath(); }
+static std::filesystem::path toStd(asp::fs::Path const& p) { return p.toStdPath().unwrapOr(std::filesystem::path{}); }
 #else
 static std::filesystem::path const& toGeode(std::filesystem::path const& p) { return p; }
 static std::filesystem::path toStd(std::filesystem::path const& p) { return p; }
@@ -1848,6 +1848,9 @@ class $modify(MozPlayLayer, PlayLayer) {
     }
 
     void switchStart(int step) {
+#if GEODE_COMP_GD_VERSION >= 22090
+        toast("StartPos Switch is not available on 2.209 yet");
+#else
         auto& list = m_fields->starts;
         if (list.empty()) return;
         std::sort(list.begin(), list.end(), [](auto a, auto b) { return a->getPositionX() < b->getPositionX(); });
@@ -1859,6 +1862,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         this->setStartPosObject(m_fields->start < 0 ? nullptr : list[m_fields->start]);
         this->resetLevelFromStart();
         this->startMusic();
+#endif
     }
 
 
@@ -1978,7 +1982,11 @@ class $modify(MozPlayLayer, PlayLayer) {
         for (auto const& r : trail) add(r, {1.f, 1.f, 0.f, .5f});
     }
 
+#if GEODE_COMP_GD_VERSION >= 22090
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+#else
     bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+#endif
         int id = level->m_levelID.value();
         // a loaded macro (same id) stays; another level starts clean
         if (g.levelID != id && !g.loaded) {
@@ -1998,7 +2006,11 @@ class $modify(MozPlayLayer, PlayLayer) {
         s_orb = {};
         stopAnalysis("Analysis stopped");
         m_fields->layout = opt("layout"); // addObject runs inside init
+#if GEODE_COMP_GD_VERSION >= 22090
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
+#else
         if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+#endif
 
         if (m_fields->layout) {
             auto flat = CCLayerColor::create({40, 125, 255, 255});
