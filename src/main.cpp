@@ -256,13 +256,8 @@ static int reach(std::vector<MozInput> const& v, std::vector<Pt> const& path) {
 }
 
 // a longer attempt that was lost by dying wins over the current one (not in practice mode)
-static bool useBest(int sl) {
-    auto pl = PlayLayer::get();
-    if (pl && pl->m_isPracticeMode && !g.slot[sl].empty()) return false;
-    if (g.simple)
-        return std::max(reach(g.best[0], g.bestPath[0]), reach(g.best[1], g.bestPath[1])) >
-            std::max(reach(g.slot[0], g.path[0]), reach(g.slot[1], g.path[1]));
-    return reach(g.best[sl], g.bestPath[sl]) > reach(g.slot[sl], g.path[sl]);
+static bool useBest(int) {
+    return false;
 }
 static std::vector<MozInput> const& kept(int sl) { return useBest(sl) ? g.best[sl] : g.slot[sl]; }
 static std::vector<Pt> const& keptPath(int sl) { return useBest(sl) ? g.bestPath[sl] : g.path[sl]; }
@@ -2440,6 +2435,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
                     [](Pt const& a, int f) { return a.frame < f; });
                 if (it == path.end() || (it->frame != frame && it == path.begin())) continue;
                 Pt to = *it;
+                if (std::abs(to.x - p->m_position.x) > 200.f) continue;
                 if (to.frame != frame) { // a converted TPS leaves gaps between points
                     auto const& from = *(it - 1);
                     float t = static_cast<float>(frame - from.frame) / static_cast<float>(to.frame - from.frame);
@@ -2467,8 +2463,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         if (pl && static_cast<GJBaseGameLayer*>(pl) == this && opt("frameadv") && !rd.on && !an.on) {
             if (!g.stepOnce) return;
             g.stepOnce = false;
-            float warp = std::clamp(m_gameState.m_timeWarp, .05f, 1.f);
-            dt = 1.0001f / (240.f * warp);
+            dt = 1.01f / static_cast<float>(macroTps());
         }
         GJBaseGameLayer::update(dt);
     }
@@ -2502,9 +2497,10 @@ class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
         // what the game was doing when each checkpoint was placed
         struct Side { double yVel = 0.0, xVel = 0.0; bool ground = false, buffered = false; };
-        struct Saved { int frame = 0; Side p1, p2; int session = -1; std::vector<MozInput> inputs[2]; size_t path[2] = {0, 0}; };
+        struct Saved { int frame = 0; Side p1, p2; };
         std::unordered_map<CheckpointObject*, Saved> checkpoints;
         CCLabelBMFont* hud = nullptr;
+        CCLabelBMFont* state = nullptr;
         bool noclipped = false; // this attempt used noclip: don't save progress
         bool ownMusic = false;  // song / time warp triggers: leave the music to the level
         float syncWait = 0.f;
@@ -2782,6 +2778,12 @@ class $modify(MozPlayLayer, PlayLayer) {
         hud->setPosition({6.f, CCDirector::get()->getWinSize().height - 6.f});
         m_uiLayer->addChild(hud, 100);
         m_fields->hud = hud;
+        auto state = CCLabelBMFont::create("STOP", "bigFont.fnt");
+        state->setScale(.4f);
+        state->setOpacity(200);
+        state->setPosition({CCDirector::get()->getWinSize().width / 2, CCDirector::get()->getWinSize().height - 24.f});
+        m_uiLayer->addChild(state, 100);
+        m_fields->state = state;
         this->schedule(schedule_selector(MozPlayLayer::updateHud), .1f);
 
         auto menu = CCMenu::create();
@@ -2827,6 +2829,19 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (an.on) text = fmt::format("ANALYZING {}/{}", an.i + 1, an.clicks.size());
         if (g.mode != Mode::Record && opt("deathinfo") && !g.death.empty()) text += "  " + g.death;
         if (m_fields->hud) m_fields->hud->setString(text.c_str());
+        if (auto state = m_fields->state) {
+            if (g.mode == Mode::Record) {
+                size_t count = g.simple ? g.slot[0].size() + g.slot[1].size() : g.slot[g.recSlot].size();
+                state->setString(fmt::format("REC {}  {} inputs", g.simple ? "" : g.recSlot ? "P2" : "P1", count).c_str());
+                state->setColor({255, 80, 80});
+            } else if (g.mode == Mode::Play) {
+                state->setString("PLAY");
+                state->setColor({90, 255, 120});
+            } else {
+                state->setString("STOP");
+                state->setColor({255, 255, 255});
+            }
+        }
         this->showFrameButtons();
     }
 
@@ -2841,8 +2856,7 @@ class $modify(MozPlayLayer, PlayLayer) {
             auto side = [](PlayerObject* p) {
                 return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
             };
-            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2), g.session,
-                {g.slot[0], g.slot[1]}, {g.path[0].size(), g.path[1].size()}};
+            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2)};
         }
         return cp;
     }
@@ -3000,13 +3014,11 @@ class $modify(MozPlayLayer, PlayLayer) {
         // practice fix: the frame clock continues exactly from the checkpoint,
         // otherwise everything recorded before it gets cut off
         int frame = 0;
-        Fields::Saved const* snap = nullptr; // inputs as they were at the checkpoint
         if (m_checkpointArray && m_checkpointArray->count() > 0) {
             auto cp = static_cast<CheckpointObject*>(m_checkpointArray->lastObject());
             auto it = m_fields->checkpoints.find(cp);
             if (it != m_fields->checkpoints.end()) {
                 auto const& saved = it->second;
-                if (saved.session == g.session) snap = &saved;
                 m_gameState.m_currentProgress = saved.frame;
                 auto restore = [](PlayerObject* p, Fields::Side const& v) {
                     p->m_yVelocity = v.yVel;
@@ -3053,17 +3065,19 @@ class $modify(MozPlayLayer, PlayLayer) {
             for (int sl = 0; sl < 2; sl++) {
                 if (!g.simple && sl != g.recSlot && !(g.fillP1 && sl == 0)) continue;
                 auto& s = g.slot[sl];
-                if (snap) s = snap->inputs[sl]; // nothing before the checkpoint can get lost
-                else std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
-                std::map<int, bool> held;
+                std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
+                // release anything still held at the checkpoint
+                std::unordered_map<int, bool> held;
                 for (auto const& in : s) held[in.button] = in.down;
-                // add an input only where the game differs from the recording
+                for (auto [button, down] : held)
+                    if (down) s.emplace_back(frame, button, sl == 1, false);
+                // record buttons the game still holds after the respawn
                 auto p = sl ? m_player2 : m_player1;
-                bool own = frame > 0 && p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode));
-                for (int button = 1; button <= 3; button++) {
-                    bool now = own && p->m_holdingButtons[button];
-                    if (now != held[button]) s.emplace_back(frame, button, sl == 1, now);
-                }
+                // a second icon outside 2-player levels has no input of its own
+                if (frame > 0 && p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode)))
+                    for (int button = 1; button <= 3; button++)
+                        if (p->m_holdingButtons[button])
+                            s.emplace_back(frame, button, sl == 1, true);
             }
         g.queue = merged(g.playSlot[0], g.playSlot[1]);
         g.next = 0;

@@ -2,17 +2,21 @@
 
 ## Latest
 
+### Input fix
+- Frame counting, practice recording and Frame Advance are back to how v1.8.1 did them
+- Only the run being recorded is saved and played; an older longer attempt is no longer used
+- Frame Fix can no longer pull the player to another part of the level
+- REC / PLAY / STOP is shown at the top of the screen
+
 ### Recording
 - Practice mode no longer loses the inputs from the start of the level
-- Inputs are copied at every checkpoint and restored exactly on respawn
-- No more extra release/press pairs after a respawn
 - Player speed and ground state are restored at checkpoints
 - The menu shows the input count of the run being recorded
 
 ### Playback
 - Record and Play always begin at the start of the level
 - Playback no longer places checkpoints, including Auto Checkpoint
-- Frame Advance steps one frame at a time and pauses the music
+- Frame Advance pauses the music
 - The song is re-synced while recording or playing (not in Practice, StartPos, platformer or levels with song / time warp triggers)
 
 ### Updates
