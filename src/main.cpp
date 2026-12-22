@@ -1382,11 +1382,12 @@ public:
 class MozPopup : public MozBase {
     CCNode* m_page = nullptr;
     CCMenu* m_menu = nullptr;
-    int m_tab = 0;
-    int m_player = 0;
-    int m_fileP = 0;
-    int m_superP = 0;
-    int m_kind = 0; // saved list: 0 full, 1 p1, 2 p2
+    // static: the menu opens again where it was closed
+    static inline int m_tab = 0;
+    static inline int m_player = 0;
+    static inline int m_fileP = 0;
+    static inline int m_superP = 0;
+    static inline int m_kind = 0; // saved list: 0 full, 1 p1, 2 p2
 
 public:
     static MozPopup* create() {
@@ -1505,7 +1506,7 @@ protected:
         else keysTab();
     }
 
-    int m_keyPage = 0;
+    static inline int m_keyPage = 0;
 
     void keysTab() {
 #ifdef GEODE_IS_WINDOWS
@@ -1565,7 +1566,7 @@ protected:
         label("No UI, with level song", 180.f, 62.f, .3f, GREY);
     }
 
-    bool m_simple = false;
+    static inline bool m_simple = false;
 
     void simpleView() {
         card(180.f, 100.f, 336.f, 128.f);
@@ -1671,7 +1672,7 @@ protected:
         }, YELLOW);
         if (m_superP) {
             toggle("StartPos Switch", "startpos", 95.f, 150.f, false,
-                "Adds < > buttons in the level to jump between start positions. Record and play a bot from the same one.");
+                "Adds < > buttons in the level to jump between start positions (PC: Q and E). Record and play a bot from the same one.");
             toggle("Click Overlay", "overlay", 265.f, 150.f, false,
                 "Shows clicks, CPS and the frame number at the bottom left. Nice for showcase videos.");
             toggle("Section Slowmo", "section", 95.f, 115.f, false,
@@ -1895,6 +1896,8 @@ static void runBind(int id, bool down) {
     }
 }
 
+static bool stepStartPos(int step);
+
 // key that is down for each action, so a release is matched even after a rebind
 static std::map<int, int> s_down;
 
@@ -1931,6 +1934,9 @@ static bool handleKey(int key, bool down, bool repeat) {
             runBind(i, true);
             return true;
         }
+    // StartPos Switch: Q previous, E next (a keybind on these keys wins)
+    if (key == static_cast<int>(KEY_Q)) return stepStartPos(-1);
+    if (key == static_cast<int>(KEY_E)) return stepStartPos(1);
     return false;
 }
 
@@ -2199,6 +2205,32 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             g.autoInput = was;
         }
     }
+
+    // Maintain Gravity (Scarlet Utils) queues its own clicks every tick. For a player
+    // the bot controls they are removed from the queue, so they never reach the game
+    void dropBotInputs() {
+        auto pl = PlayLayer::get();
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.mode == Mode::Idle) return;
+        if (!g.playSlot[0] && !g.playSlot[1]) return;
+        bool two = m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode;
+        bool flip = this->flipped();
+        m_queuedButtons.erase(std::remove_if(m_queuedButtons.begin(), m_queuedButtons.end(),
+            [two, flip](PlayerButtonCommand const& c) {
+                return g.playSlot[two && c.m_isPlayer2 != flip ? 1 : 0];
+            }), m_queuedButtons.end());
+    }
+
+#if GEODE_COMP_GD_VERSION >= 22081
+    void processQueuedButtons(float dt, bool clearInputQueue) {
+        this->dropBotInputs();
+        GJBaseGameLayer::processQueuedButtons(dt, clearInputQueue);
+    }
+#else
+    void processQueuedButtons() {
+        this->dropBotInputs();
+        GJBaseGameLayer::processQueuedButtons();
+    }
+#endif
 
     void playDue() {
         auto pl = PlayLayer::get();
@@ -2695,7 +2727,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         std::string text;
         if (!Mod::get()->getSavedValue<bool>("hud", true)) {}
         else if (g.mode == Mode::Record) {}
-        else if (g.mode == Mode::Play) text = "PLAY";
+        else if (g.mode == Mode::Play) text = fmt::format("PLAY {}/{}", g.next, g.queue.size());
         if (g.mode != Mode::Record && opt("noclip-all") && Mod::get()->getSavedValue<bool>("hud", true))
             text += fmt::format("  NOCLIP hits: {}", g.deaths);
         if (an.on) text = fmt::format("ANALYZING {}/{}", an.i + 1, an.clicks.size());
@@ -2933,6 +2965,19 @@ class $modify(MozPlayLayer, PlayLayer) {
         PlayLayer::onQuit();
     }
 };
+
+#ifdef GEODE_IS_WINDOWS
+static bool stepStartPos(int step) {
+    auto pl = PlayLayer::get();
+    if (!pl || pl->m_isPaused || !opt("startpos")) return false;
+    auto scene = CCDirector::get()->getRunningScene();
+    if (scene && scene->getChildByType<MozPopup>(0)) return false;
+    auto layer = static_cast<MozPlayLayer*>(pl);
+    if (layer->m_fields->starts.empty()) return false;
+    layer->switchStart(step);
+    return true;
+}
+#endif
 
 // MOZ DASH ORB as a real item in the editor's orb tab
 static bool s_mozPicked = false;

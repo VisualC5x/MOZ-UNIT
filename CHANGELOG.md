@@ -1,9 +1,13 @@
 ## What's New in v1.8
 
 ### Changed
+- The menu opens again on the tab you left
+- StartPos Switch: Q and E keys on PC
+- The HUD shows playback progress (PLAY sent/total)
 - Menu background: a soft gradient in the theme color over the frosted glass
 
 ### Fixed
+- Clicks queued by other mods for a bot-controlled player are removed before the game sees them
 - Windows build error on all three versions
 - Swift Click together with Scarlet Utils Maintain Gravity no longer spams clicks
 - Inputs sent by other mods to a bot-controlled player are ignored completely
