@@ -1,3 +1,9 @@
+# v1.8.1
+- Fixed practice mode recording losing the start of the level
+- Exact player state is restored on checkpoint respawn
+- Fixed menu icons changing size and jumping
+- Brighter banana yellow theme
+
 ## What's New in v1.8
 
 ### Changed

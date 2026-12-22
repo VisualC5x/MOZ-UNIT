@@ -159,10 +159,10 @@ constexpr float KX = 1.f, KY = 1.f;
 static CCPoint at(float x, float y) { return {x + 18.f, y + 12.f}; }
 
 // ================= theme =================
-static ccColor3B YELLOW{255, 225, 90};       // accent, chosen in Tools
+static ccColor3B YELLOW{255, 240, 0};       // accent, chosen in Tools
 struct Accent { const char* name; ccColor3B color; };
 static const Accent ACCENTS[] = {
-    {"Banana", {255, 225, 90}}, {"Sky", {90, 200, 255}}, {"Mint", {90, 235, 170}},
+    {"Banana", {255, 240, 0}}, {"Sky", {90, 200, 255}}, {"Mint", {90, 235, 170}},
     {"Pink", {255, 130, 190}}, {"Orange", {255, 165, 70}},
 };
 constexpr ccColor3B DARK{8, 8, 8};
@@ -331,7 +331,7 @@ static int macroTps() { return std::clamp(saved("tps", 240), 60, 10000); }
 struct Swatch { const char* name; ccColor3B color; };
 static const Swatch SWATCHES[] = {
     {"Blue", {40, 125, 255}}, {"Dark Blue", {0, 80, 205}}, {"Black", {0, 0, 0}},
-    {"White", {255, 255, 255}}, {"Banana", {255, 225, 90}}, {"Orange", {255, 160, 50}},
+    {"White", {255, 255, 255}}, {"Banana", {255, 240, 0}}, {"Orange", {255, 160, 50}},
     {"Green", {60, 200, 100}}, {"Purple", {130, 80, 220}}, {"Grey", {90, 90, 100}},
 };
 static int swatchIndex(const char* key, int def) { return std::clamp(saved(key, def), 0, 8); }
@@ -1951,8 +1951,8 @@ static void addMozButton(CCNode* layer, char const* menuID) {
     }
     // same size as the neighbouring buttons
     float size = 40.f;
-    if (auto first = menu->getChildByType<CCMenuItemSpriteExtra>(0))
-        size = first->getScaledContentSize().height;
+    if (auto first = menu->getChildByType<CCMenuItemSpriteExtra>(0)) // ignore a press animation in progress
+        size = first->getContentSize().height * first->m_baseScale;
     auto spr = CCSprite::create("moz.png"_spr);
     if (!spr) return;
     spr->setScale(size / spr->getContentSize().height);
@@ -1960,6 +1960,9 @@ static void addMozButton(CCNode* layer, char const* menuID) {
     btn->setID("moz-button"_spr);
     menu->addChild(btn);
     if (!own) menu->updateLayout();
+    // the layout rescales the buttons: without this they jump in size when touched
+    for (auto child : CCArrayExt<CCNode*>(menu->getChildren()))
+        if (auto item = typeinfo_cast<CCMenuItemSpriteExtra*>(child)) item->m_baseScale = item->getScale();
 }
 
 // the slot the bot is not using in a 2-player level (-1 = none)
@@ -2218,7 +2221,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 
     void playDue() {
         auto pl = PlayLayer::get();
-        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.mode == Mode::Idle) return;
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.mode == Mode::Idle || g.resetting) return;
         int frame = curFrame(this);
         int offset = frameOffset();
         while (g.next < g.queue.size() && static_cast<int>(g.queue[g.next].frame) + offset <= frame) {
@@ -2343,7 +2346,7 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 
     void framePath() {
         auto pl = PlayLayer::get();
-        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.mode == Mode::Idle || an.on) return;
+        if (!pl || static_cast<GJBaseGameLayer*>(pl) != this || g.mode == Mode::Idle || an.on || g.resetting) return;
         bool two = m_levelSettings->m_twoPlayerMode;
         int frame = g.tickFrame;
         for (int sl = 0; sl < 2; sl++) {
@@ -2421,7 +2424,10 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 
 class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
-        std::unordered_map<CheckpointObject*, std::pair<double, double>> vel;
+        // what the game was doing when each checkpoint was placed
+        struct Side { double yVel = 0.0, xVel = 0.0; bool ground = false, buffered = false; };
+        struct Saved { int frame = 0; Side p1, p2; };
+        std::unordered_map<CheckpointObject*, Saved> checkpoints;
         CCLabelBMFont* hud = nullptr;
         bool noclipped = false; // this attempt used noclip: don't save progress
         int hidden = -1;        // player slot currently hidden
@@ -2746,8 +2752,12 @@ class $modify(MozPlayLayer, PlayLayer) {
 
     CheckpointObject* createCheckpoint() {
         auto cp = PlayLayer::createCheckpoint();
-        if (cp && m_player1 && m_player2)
-            m_fields->vel[cp] = {m_player1->m_yVelocity, m_player2->m_yVelocity};
+        if (cp && m_player1 && m_player2) {
+            auto side = [](PlayerObject* p) {
+                return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
+            };
+            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2)};
+        }
         return cp;
     }
 
@@ -2884,21 +2894,36 @@ class $modify(MozPlayLayer, PlayLayer) {
         m_fields->trail.clear();
         PlayLayer::resetLevel();
         g.resetting = false;
-        m_fields->lastCheckpoint = curFrame(this);
 
-        // practice fix: restore exact velocity of the checkpoint
+        // practice fix: the frame clock continues exactly from the checkpoint,
+        // otherwise everything recorded before it gets cut off
+        int frame = 0;
         if (m_checkpointArray && m_checkpointArray->count() > 0) {
             auto cp = static_cast<CheckpointObject*>(m_checkpointArray->lastObject());
-            auto it = m_fields->vel.find(cp);
-            if (it != m_fields->vel.end()) {
-                m_player1->m_yVelocity = it->second.first;
-                m_player2->m_yVelocity = it->second.second;
+            auto it = m_fields->checkpoints.find(cp);
+            if (it != m_fields->checkpoints.end()) {
+                auto const& saved = it->second;
+                m_gameState.m_currentProgress = saved.frame;
+                auto restore = [](PlayerObject* p, Fields::Side const& v) {
+                    p->m_yVelocity = v.yVel;
+                    p->m_platformerXVelocity = v.xVel;
+                    p->m_isOnGround = v.ground;
+                    p->m_jumpBuffered = v.buffered;
+                };
+                restore(m_player1, saved.p1);
+                restore(m_player2, saved.p2);
             }
+            frame = curFrame(this);
+        } else {
+            m_gameState.m_currentProgress = 0;
+            m_fields->checkpoints.clear();
         }
+        m_fields->lastCheckpoint = frame;
+        g.tickFrame = frame;
+
         if (rd.pending && g.mode == Mode::Play) { rd.pending = false; rd.on = true; }
         if (g.mode == Mode::Idle) return;
 
-        int frame = m_checkpointArray && m_checkpointArray->count() ? curFrame(this) : 0;
         if (g.mode == Mode::Record && frame == 0 && g.simple) {
             if (std::max(reach(g.slot[0], g.path[0]), reach(g.slot[1], g.path[1])) >
                 std::max(reach(g.best[0], g.bestPath[0]), reach(g.best[1], g.bestPath[1])))
@@ -3042,7 +3067,7 @@ class $modify(MozEditorUI, EditorUI) {
             tintPreview(item);
             auto tag = CCLabelBMFont::create("MOZ", "bigFont.fnt");
             tag->setScale(.3f);
-            tag->setColor({255, 225, 90});
+            tag->setColor({255, 240, 0});
             tag->setPosition({item->getContentSize().width / 2, 7.f});
             item->addChild(tag, 10);
             bar->m_buttonArray->insertObject(item, 0);
