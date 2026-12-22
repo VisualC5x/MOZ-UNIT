@@ -1,6 +1,7 @@
 ## What's New in v1.8
 
 ### Changed
+- FRAME and STEP buttons in the level for Frame Advance, on PC too
 - The menu opens again on the tab you left
 - StartPos Switch: Q and E keys on PC
 - The HUD shows playback progress (PLAY sent/total)

@@ -1643,7 +1643,7 @@ protected:
             {"Gravity Lock", "gravlock", "No portal, pad or orb can flip gravity, in any game mode. For levels with very fast gravity changes."},
             {"Wave Lock", "wavelock", "Same as Gravity Lock, but only while you are the wave."},
             {"Pad Freeze", "padfreeze", "Stacked blue pad and orb are hit together but the icon does not move. Without multi activate they work only once."},
-            {"Frame Advance", "frameadv", "The level is frozen. Tap STEP to move one frame."},
+            {"Frame Advance", "frameadv", "FRAME in the level turns it on and off, STEP moves one frame. On PC enable Show Cursor In-Game in the game options."},
             {"Noclip", "noclip-all", "You cannot die. The HUD counts hits."},
             {"Hitboxes", "hitboxes", "Draws hitboxes and your icon's recent path: solids blue, hazards red, orbs and pads green."},
             {"Auto Checkpoint", "autocp", "Practice mode: places a checkpoint every second."},
@@ -2074,6 +2074,10 @@ static void ghostHit(PlayerObject* player, EffectGameObject* object) {
     player->spawnCircle();
 }
 
+#ifdef GEODE_IS_WINDOWS
+static bool mouseOnFrameButton();
+#endif
+
 class $modify(MozGameLayer, GJBaseGameLayer) {
     void note(bool down, int button) {
         if (button != 1) return;
@@ -2093,6 +2097,10 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             if (g.injecting && down) s_orb.glide[isPlayer1 ? 0 : 1].on = false;
             return GJBaseGameLayer::handleButton(down, button, isPlayer1);
         }
+
+#ifdef GEODE_IS_WINDOWS
+        if (down && button == 1 && !g.autoInput && mouseOnFrameButton()) return;
+#endif
 
         // until the split, every click belongs to the only player (P1)
         bool two = m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode;
@@ -2377,22 +2385,15 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
 #endif
 };
 
-// on PC a click on screen is also a jump, so frames are stepped with the keybind only
-static bool stepButton() {
-#ifdef GEODE_IS_WINDOWS
-    return false;
-#else
-    return opt("frameadv");
-#endif
-}
-
 class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
         std::unordered_map<CheckpointObject*, std::pair<double, double>> vel;
         CCLabelBMFont* hud = nullptr;
         bool noclipped = false; // this attempt used noclip: don't save progress
         int hidden = -1;        // player slot currently hidden
-        CCMenu* step = nullptr;
+        CCMenu* step = nullptr;                  // frame advance buttons
+        CCMenuItemSpriteExtra* stepItem = nullptr;
+        ButtonSprite* frameSprite = nullptr;
         std::vector<GameObject*> solid;   // objects that have a hitbox
         std::vector<GameObject*> removed; // layout mode: decoration and no-touch
         CCDrawNode* outline = nullptr;    // hitboxes of hidden objects
@@ -2671,10 +2672,29 @@ class $modify(MozPlayLayer, PlayLayer) {
         auto item = CCMenuItemExt::createSpriteExtra(spr, [](CCMenuItemSpriteExtra*) { g.stepOnce = true; });
         item->setPosition({30.f, 44.f});
         menu->addChild(item);
-        menu->setVisible(stepButton());
+        m_fields->stepItem = item;
+        auto frameSpr = ButtonSprite::create("FRAME", "bigFont.fnt", "GJ_button_02.png", .8f);
+        frameSpr->setScale(.42f);
+        frameSpr->setOpacity(180);
+        auto toggle = CCMenuItemExt::createSpriteExtra(frameSpr, [this](CCMenuItemSpriteExtra*) {
+            Mod::get()->setSavedValue<bool>("frameadv", !opt("frameadv"));
+            g.stepOnce = false;
+            this->showFrameButtons();
+        });
+        toggle->setPosition({30.f, 72.f});
+        menu->addChild(toggle);
+        m_fields->frameSprite = frameSpr;
         m_uiLayer->addChild(menu, 100);
         m_fields->step = menu;
+        this->showFrameButtons();
         return true;
+    }
+
+    // FRAME is yellow while frame advance is on, STEP only shows then
+    void showFrameButtons() {
+        bool on = opt("frameadv");
+        if (m_fields->stepItem) m_fields->stepItem->setVisible(on);
+        if (m_fields->frameSprite) m_fields->frameSprite->setColor(on ? YELLOW : ccColor3B{255, 255, 255});
     }
 
     void updateHud(float) {
@@ -2687,7 +2707,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (an.on) text = fmt::format("ANALYZING {}/{}", an.i + 1, an.clicks.size());
         if (g.mode != Mode::Record && opt("deathinfo") && !g.death.empty()) text += "  " + g.death;
         if (m_fields->hud) m_fields->hud->setString(text.c_str());
-        if (m_fields->step) m_fields->step->setVisible(stepButton());
+        this->showFrameButtons();
     }
 
     CheckpointObject* createCheckpoint() {
@@ -2930,6 +2950,19 @@ static bool stepStartPos(int step) {
     if (layer->m_fields->starts.empty()) return false;
     layer->switchStart(step);
     return true;
+}
+#endif
+
+#ifdef GEODE_IS_WINDOWS
+static bool mouseOnFrameButton() {
+    auto pl = PlayLayer::get();
+    if (!pl) return false;
+    auto menu = static_cast<MozPlayLayer*>(pl)->m_fields->step;
+    if (!menu || !menu->isVisible()) return false;
+    auto mouse = menu->convertToNodeSpace(geode::cocos::getMousePos());
+    for (auto item : CCArrayExt<CCNode*>(menu->getChildren()))
+        if (item->isVisible() && item->boundingBox().containsPoint(mouse)) return true;
+    return false;
 }
 #endif
 
