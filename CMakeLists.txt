@@ -22,4 +22,9 @@ CPMAddPackage(
 )
 target_include_directories(${PROJECT_NAME} PRIVATE ${gdr_SOURCE_DIR}/include)
 
+# lets the mod find its own GitHub releases
+if (DEFINED ENV{GITHUB_REPOSITORY})
+    target_compile_definitions(${PROJECT_NAME} PRIVATE MOZ_REPO="$ENV{GITHUB_REPOSITORY}")
+endif()
+
 setup_geode_mod(${PROJECT_NAME})

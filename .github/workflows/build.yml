@@ -1,50 +1,63 @@
-name: Build MOZ Unit
+name: Release MOZ Unit
 on:
   push:
+    branches: [main, master]
   workflow_dispatch:
 permissions:
-  contents: read
-  actions: write
+  contents: write
+env:
+  TAG: v1.6.${{ github.run_number }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        gd: ['2074', '2081']
+        gd: ['2074', '2081', '2091']
         target: [Win64, Android64]
         include:
           - { target: Win64, os: windows-latest }
           - { target: Android64, os: ubuntu-latest }
-    name: GD ${{ matrix.gd }} ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Select game version
         shell: bash
-        run: cp mod.${{ matrix.gd }}.json mod.json
+        run: jq --arg v "$TAG" '.version = $v' mod.${{ matrix.gd }}.json > mod.json
       - uses: geode-sdk/build-geode-mod@main
         id: build
         with:
           sdk: given
           target: ${{ matrix.target }}
-          # pin bindings to match each SDK version (latest main breaks old SDKs)
-          bindings-ref: ${{ matrix.gd == '2074' && '262722335fa38846bd3df71ea6cad2d615534b6e' || '7431f0cf02fac40e6fa04faf30a7e248a6fee60d' }}
-          # build Codegen from the pinned bindings instead of downloading the latest one
+          combine: true
+          bindings-ref: ${{ matrix.gd == '2074' && '262722335fa38846bd3df71ea6cad2d615534b6e' || matrix.gd == '2081' && '7431f0cf02fac40e6fa04faf30a7e248a6fee60d' || 'main' }}
           configure-args: -DSKIP_BUILDING_CODEGEN=OFF
-      - uses: actions/upload-artifact@v4
-        with:
-          name: part-${{ matrix.gd }}-${{ matrix.target }}
-          path: ${{ steps.build.outputs.build-output }}/*.geode
-          if-no-files-found: error
+      - name: Send to the draft release
+        shell: bash
+        run: |
+          out="$(cygpath -u '${{ steps.build.outputs.build-output }}' 2>/dev/null || echo '${{ steps.build.outputs.build-output }}')"
+          cp "$out"/*.geode part-${{ matrix.gd }}-${{ matrix.target }}.geode
+          gh release upload "$TAG" part-${{ matrix.gd }}-${{ matrix.target }}.geode --clobber
 
   merge:
-    name: One .geode for Windows + Android (GD ${{ matrix.gd }})
     needs: build
-    runs-on: ubuntu-latest
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        gd: ['2074', '2081']
+        include:
+          - { gd: '2074', name: '2.207' }
+          - { gd: '2081', name: '2.208' }
+          - { gd: '2091', name: '2.209' }
+    runs-on: ubuntu-latest
     steps:
       - uses: robinraju/release-downloader@v1.13
         with:
@@ -53,31 +66,25 @@ jobs:
           fileName: "*-linux.zip"
           extract: true
           out-file-path: cli
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: part-${{ matrix.gd }}-*
-          path: parts
-      - name: Merge platforms
-        shell: bash
+      - name: Merge Windows + Android
         run: |
           chmod +x cli/geode
-          mapfile -t files < <(find parts -name '*.geode' | sort)
-          if [ "${#files[@]}" -ne 2 ]; then echo "Expected 2 builds, got ${#files[@]}"; exit 1; fi
-          cli/geode package merge "${files[@]}"
-          mkdir out
-          cp "${files[0]}" "out/MOZ-Unit-GD-${{ matrix.gd }}.geode"
-      # archive: false uploads the .geode itself, not a zip
-      - uses: actions/upload-artifact@v7
-        with:
-          path: out/MOZ-Unit-GD-${{ matrix.gd }}.geode
-          archive: false
-          if-no-files-found: error
+          gh release download "$TAG" --pattern "part-${{ matrix.gd }}-Win64.geode" --pattern "part-${{ matrix.gd }}-Android64.geode"
+          cli/geode package merge part-${{ matrix.gd }}-Win64.geode part-${{ matrix.gd }}-Android64.geode
+          out="LNTB017.MOZ-UNIT.${{ matrix.name }}.geode"
+          cp part-${{ matrix.gd }}-Win64.geode "$out"
+          gh release upload "$TAG" "$out" --clobber
 
-  cleanup:
-    name: Remove temporary parts
-    needs: merge
+  publish:
+    needs: [prepare, merge]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: geekyeggo/delete-artifact@v5
-        with:
-          name: part-*
+      - name: Remove parts and publish
+        run: |
+          for a in $(gh release view "$TAG" --json assets -q '.assets[].name' | grep '^part-' || true); do
+            gh release delete-asset "$TAG" "$a" -y
+          done
+          count=$(gh release view "$TAG" --json assets -q '.assets | length')
+          if [ "$count" -eq 0 ]; then gh release delete "$TAG" -y; exit 1; fi
+          gh release edit "$TAG" --draft=false --latest

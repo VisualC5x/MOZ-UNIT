@@ -6,6 +6,13 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/PlayerObject.hpp>
+#if GEODE_COMP_GD_VERSION < 22090
+#include <Geode/modify/CCKeyboardDispatcher.hpp>
+#endif
+#include <Geode/utils/web.hpp>
+#if GEODE_COMP_GD_VERSION >= 22081
+#include <Geode/utils/async.hpp>
+#endif
 #include <Geode/binding/FMODAudioEngine.hpp>
 #include <chrono>
 #include <cmath>
@@ -20,6 +27,24 @@
 #include <unordered_map>
 
 using namespace geode::prelude;
+
+// Geode v6 uses asp::fs paths, older versions use std::filesystem
+#if GEODE_COMP_GD_VERSION >= 22090
+#include <asp/fs/std.hpp>
+static auto toGeode(std::filesystem::path const& p) { return asp::fs::Path::fromStdPath(p); }
+static std::filesystem::path toStd(asp::fs::Path const& p) { return p.toStdPath(); }
+#else
+static std::filesystem::path const& toGeode(std::filesystem::path const& p) { return p; }
+static std::filesystem::path toStd(std::filesystem::path const& p) { return p; }
+#endif
+static std::string pathText(std::filesystem::path const& p) {
+    auto u = p.u8string();
+    return std::string(u.begin(), u.end());
+}
+
+#if GEODE_COMP_GD_VERSION == 22081
+#include <eclipse.ffmpeg-api/include/events.hpp>
+#endif
 
 // ================= macro format =================
 struct MozInput : gdr::Input {
@@ -194,8 +219,8 @@ static void applyFps() {
 
 // ================= files (.gdr) =================
 static std::filesystem::path macroDir() {
-    auto dir = Mod::get()->getSaveDir() / "macros";
-    (void)file::createDirectoryAll(dir);
+    auto dir = toStd(Mod::get()->getSaveDir()) / "macros";
+    (void)file::createDirectoryAll(toGeode(dir));
     return dir;
 }
 
@@ -217,13 +242,13 @@ static std::filesystem::path saveMacro(bool a, bool b, std::string const& tag) {
     std::error_code ec;
     for (int n = 2; std::filesystem::exists(macroDir() / name, ec); n++)
         name = fmt::format("{} [ID {}] {} Bot ({}).gdr", title, m.levelInfo.id, kind == "FULL" ? "Full" : kind, n);
-    auto res = file::writeBinary(macroDir() / name, m.exportData(false));
+    auto res = file::writeBinary(toGeode(macroDir() / name), m.exportData(false));
     toast(res ? "Saved " + name : "Save failed");
     return res ? macroDir() / name : std::filesystem::path();
 }
 
 static void loadMacro(std::filesystem::path const& path) {
-    auto data = file::readBinary(path);
+    auto data = file::readBinary(toGeode(path));
     if (!data) return toast("Cannot read file");
     try {
         std::vector<uint8_t> bytes = data.unwrap();
@@ -275,8 +300,9 @@ static bool startRecord(int slot) {
     g.mode = Mode::Record;
     g.recSlot = slot;
     g.slot[slot].clear();
+    g.slot[slot].reserve(8192); // no reallocation hitches while recording
     g.playSlot[slot] = false;
-    g.playSlot[1 - slot] = !g.slot[1 - slot].empty();
+    g.playSlot[1 - slot] = false; // the other player does nothing while recording
     restartLevel();
     return true;
 }
@@ -395,6 +421,256 @@ static void advanceAnalysis(bool ok) {
     an.marks.push_back({an.pos, static_cast<int>(all[index].frame), an.good, all[index].player2});
     an.i++;
     an.d = an.phase = an.good = 0;
+}
+
+// ================= video render (FFmpeg API mod) =================
+static struct Render {
+    bool pending = false, on = false;
+    float tail = -1.f;      // seconds left after the level is finished
+    int w = 1280, h = 720, fps = 60;
+    GLuint fbo = 0, tex = 0;
+    std::vector<uint8_t> pixels;
+    std::filesystem::path file;
+#if GEODE_COMP_GD_VERSION == 22081
+    std::unique_ptr<ffmpeg::events::Recorder> rec;
+#endif
+} rd;
+
+static std::filesystem::path renderDir() {
+    auto dir = toStd(Mod::get()->getSaveDir()) / "renders";
+    (void)file::createDirectoryAll(toGeode(dir));
+    return dir;
+}
+
+static void finishRender(std::string const& msg) {
+    rd.pending = false;
+    if (!rd.on) return;
+    rd.on = false;
+#if GEODE_COMP_GD_VERSION == 22081
+    if (rd.rec) rd.rec->stop();
+    rd.rec.reset();
+#endif
+    if (rd.fbo) glDeleteFramebuffers(1, &rd.fbo);
+    if (rd.tex) ccGLDeleteTexture(rd.tex);
+    rd.fbo = rd.tex = 0;
+    rd.pixels = {};
+    g.mode = Mode::Idle;
+    toast(msg);
+    if (msg.starts_with("Render saved")) (void)utils::file::openFolder(toGeode(renderDir()));
+}
+
+static void startRender() {
+#if GEODE_COMP_GD_VERSION == 22081
+    if (rd.on || rd.pending) return toast("Already rendering");
+    if (!PlayLayer::get()) return toast("Enter a level first");
+    if (g.slot[0].empty() && g.slot[1].empty()) return toast("Record or load a bot first");
+    bool hd = saved("render-hd", 0) == 1;
+    rd.w = hd ? 1920 : 1280;
+    rd.h = hd ? 1080 : 720;
+    rd.fps = saved("render-fps", 60);
+
+    auto codecs = ffmpeg::events::Recorder::getAvailableCodecs();
+    std::string codec;
+    for (auto want : {"libx264", "h264_mediacodec", "h264_nvenc", "mpeg4"})
+        if (std::find(codecs.begin(), codecs.end(), want) != codecs.end()) { codec = want; break; }
+    if (codec.empty()) return toast("FFmpeg API: no video codec found");
+
+    ffmpeg::RenderSettings set;
+    set.m_pixelFormat = ffmpeg::PixelFormat::RGB0;
+    set.m_codec = codec;
+    set.m_bitrate = hd ? 20000000 : 10000000;
+    set.m_width = rd.w;
+    set.m_height = rd.h;
+    set.m_fps = rd.fps;
+    std::error_code ec;
+    int n = 1;
+    do rd.file = renderDir() / fmt::format("level {} ({}).mp4", g.levelID, n++);
+    while (std::filesystem::exists(rd.file, ec));
+    set.m_outputFile = rd.file;
+
+    rd.rec = std::make_unique<ffmpeg::events::Recorder>();
+    if (!rd.rec->isValid() || rd.rec->init(set).isErr()) {
+        rd.rec.reset();
+        return toast("Could not start FFmpeg");
+    }
+    if (!startPlay(true, true)) { rd.rec->stop(); rd.rec.reset(); return; }
+    g.speed = 1.f;
+    rd.tail = -1.f;
+    rd.pending = true; // capture starts when the level restarts
+#else
+    toast("Render needs GD 2.2081");
+#endif
+}
+
+static void captureFrame() {
+#if GEODE_COMP_GD_VERSION == 22081
+    auto director = CCDirector::get();
+    auto pl = PlayLayer::get();
+    if (!pl || !rd.rec) return;
+    GLint oldFbo = 0, view[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo);
+    glGetIntegerv(GL_VIEWPORT, view);
+    if (!rd.fbo) {
+        glGenTextures(1, &rd.tex);
+        ccGLBindTexture2D(rd.tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rd.w, rd.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glGenFramebuffers(1, &rd.fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, rd.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rd.tex, 0);
+        rd.pixels.resize(static_cast<size_t>(rd.w) * rd.h * 4);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, rd.fbo);
+    glViewport(0, 0, rd.w, rd.h);
+    glClear(GL_COLOR_BUFFER_BIT);
+    // hide every UI piece for this frame only
+    CCNode* ui[] = {pl->m_uiLayer, pl->m_progressBar, pl->m_percentageLabel, pl->m_attemptLabel,
+                    pl->getChildByType<EndLevelLayer>(0)};
+    bool was[5] = {};
+    for (int i = 0; i < 5; i++)
+        if (ui[i]) { was[i] = ui[i]->isVisible(); ui[i]->setVisible(false); }
+    pl->visit(); // only the level: no pause menu or notifications
+    for (int i = 0; i < 5; i++)
+        if (ui[i]) ui[i]->setVisible(was[i]);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, rd.w, rd.h, GL_RGBA, GL_UNSIGNED_BYTE, rd.pixels.data());
+    glBindFramebuffer(GL_FRAMEBUFFER, oldFbo);
+    glViewport(view[0], view[1], view[2], view[3]);
+    if (rd.rec->writeFrame(rd.pixels).isErr()) finishRender("Render failed");
+#endif
+}
+
+// hides the pause menu for 2 seconds and tags each player
+static void markPlayers() {
+    auto pl = PlayLayer::get();
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!pl || !scene) return toast("Enter a level first");
+    Ref<PauseLayer> pause = scene->getChildByType<PauseLayer>(0);
+    if (pause) pause->setVisible(false);
+    auto overlay = CCNode::create();
+    scene->addChild(overlay, 1000);
+    for (int i = 0; i < 2; i++) {
+        if (i == 1 && !pl->m_gameState.m_isDualMode) continue;
+        auto p = i ? pl->m_player2 : pl->m_player1;
+        if (!p || !p->getParent()) continue;
+        auto pos = p->getParent()->convertToWorldSpace(p->getPosition());
+        auto ring = CCDrawNode::create();
+        ccColor4F c = i ? ccColor4F{.2f, .7f, 1.f, .45f} : ccColor4F{1.f, .85f, .2f, .45f};
+        ring->drawDot(pos, 22.f, c);
+        overlay->addChild(ring);
+        auto l = CCLabelBMFont::create(i ? "P2" : "P1", "bigFont.fnt");
+        l->setScale(.8f);
+        l->setPosition({pos.x, pos.y + 34.f});
+        overlay->addChild(l, 1);
+    }
+    overlay->runAction(CCSequence::create(
+        CCDelayTime::create(2.f),
+        CallFuncExt::create([pause, overlay] {
+            if (pause) pause->setVisible(true);
+            overlay->removeFromParent();
+        }),
+        nullptr));
+}
+
+// ================= keybinds =================
+struct Bind { const char* name; const char* key; };
+static const Bind BINDS[] = {
+    {"Open Menu", "k-menu"}, {"Speedhack", "k-speed"}, {"Record P1", "k-rec1"},
+    {"Record P2", "k-rec2"}, {"Play P1", "k-play1"}, {"Play P2", "k-play2"},
+    {"Play Full Bot", "k-full"}, {"Stop Bot", "k-stop"}, {"Save Full Bot", "k-save"},
+    {"Noclip", "k-noclip"}, {"Hitboxes", "k-hit"}, {"Layout Mode", "k-layout"},
+    {"Frame Step", "k-step"}, {"Render", "k-render"}, {"Frame Counter", "k-frames"},
+};
+constexpr int BIND_COUNT = 15;
+static int s_waiting = -1;                 // action waiting for a key
+static std::function<void()> s_bound;      // redraws the menu after binding
+
+static std::string keyName(int key) {
+    if (!key) return "-";
+    auto name = CCDirector::get()->getKeyboardDispatcher()->keyToString(static_cast<enumKeyCodes>(key));
+    return name ? std::string(name) : fmt::format("Key {}", key);
+}
+
+// ================= self update =================
+#ifndef MOZ_REPO
+#define MOZ_REPO ""
+#endif
+#if GEODE_COMP_GD_VERSION >= 22090
+#define MOZ_ASSET "LNTB017.MOZ-UNIT.2.209.geode"
+#elif GEODE_COMP_GD_VERSION >= 22081
+#define MOZ_ASSET "LNTB017.MOZ-UNIT.2.208.geode"
+#else
+#define MOZ_ASSET "LNTB017.MOZ-UNIT.2.207.geode"
+#endif
+
+static void httpGet(std::string const& url, std::function<void(web::WebResponse const&)> done) {
+    auto req = web::WebRequest();
+    req.userAgent("MOZ-Unit");
+#if GEODE_COMP_GD_VERSION >= 22081
+    static async::TaskHolder<web::WebResponse> task;
+    task.spawn(req.get(url), [done](web::WebResponse res) { done(res); });
+#else
+    static EventListener<web::WebTask> listener;
+    static std::function<void(web::WebResponse const&)> next;
+    next = done;
+    listener.bind([](web::WebTask::Event* e) {
+        if (auto res = e->getValue()) {
+            auto fn = next; // the callback may start another request
+            fn(*res);
+        }
+    });
+    listener.setFilter(req.get(url));
+#endif
+}
+
+// replaces this mod's own .geode file, same place and same name
+static void downloadUpdate(std::string const& url) {
+    toast("Downloading update...");
+    queueInMainThread([url] {
+        httpGet(url, [](web::WebResponse const& res) {
+            if (!res.ok()) return toast("Download failed");
+            ByteVector data = res.data();
+            if (data.size() < 1000 || data[0] != 'P' || data[1] != 'K') return toast("Bad update file");
+            if (!file::writeBinary(Mod::get()->getPackagePath(), data)) return toast("Could not replace the mod");
+            toast("Updated! Restart the game");
+        });
+    });
+}
+
+static void checkUpdate(bool manual) {
+    std::string repo = MOZ_REPO;
+    if (repo.empty()) {
+        if (manual) toast("Updates work in GitHub release builds");
+        return;
+    }
+    httpGet("https://api.github.com/repos/" + repo + "/releases/latest", [manual](web::WebResponse const& res) {
+        auto json = res.json();
+        if (!res.ok() || !json) {
+            if (manual) toast("Could not check for updates");
+            return;
+        }
+        auto root = json.unwrap();
+        auto tag = root["tag_name"].asString().unwrapOr("");
+        auto latest = VersionInfo::parse(tag);
+        std::string url;
+        if (auto assets = root["assets"].asArray())
+            for (auto const& a : assets.unwrap())
+                if (a["name"].asString().unwrapOr("") == MOZ_ASSET)
+                    url = a["browser_download_url"].asString().unwrapOr("");
+        if (!latest || url.empty() || !(latest.unwrap() > Mod::get()->getVersion())) {
+            if (manual) toast("MOZ Unit is up to date");
+            return;
+        }
+        auto notes = root["body"].asString().unwrapOr("");
+        if (notes.size() > 350) {
+            size_t cut = 350;
+            while (cut > 0 && (notes[cut] & 0xC0) == 0x80) cut--;
+            notes = notes.substr(0, cut) + "...";
+        }
+        createQuickPopup(("New update " + tag).c_str(), notes, "Later", "Update",
+            [url](FLAlertLayer*, bool yes) { if (yes) downloadUpdate(url); });
+    });
 }
 
 // ================= popup =================
@@ -580,7 +856,7 @@ class EditPopup : public MozBase {
         m_name = TextInput::create(230.f, "Bot name");
         m_name->setMaxCharCount(40);
         m_name->setFilter("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_[]()");
-        auto stem = utils::string::pathToString(m_path.stem());
+        auto stem = pathText(m_path.stem());
         auto tail = " - " + kindOf(stem);
         if (stem.ends_with(tail)) stem.resize(stem.size() - tail.size());
         m_name->setString(stem.substr(0, 40));
@@ -640,11 +916,11 @@ class EditPopup : public MozBase {
     void save() {
         std::string name = m_name->getString();
         if (name.empty()) return toast("Type a name");
-        auto tail = " - " + kindOf(utils::string::pathToString(m_path.stem()));
+        auto tail = " - " + kindOf(pathText(m_path.stem()));
         auto target = macroDir() / (name + tail + ".gdr");
         std::error_code ec;
         if (target != m_path && std::filesystem::exists(target, ec)) return toast("That name is taken");
-        if (!file::writeBinary(target, m_macro.exportData(false))) return toast("Save failed");
+        if (!file::writeBinary(toGeode(target), m_macro.exportData(false))) return toast("Save failed");
         if (target != m_path) std::filesystem::remove(m_path, ec);
         m_path = target;
         toast("Saved");
@@ -696,7 +972,7 @@ class EditPopup : public MozBase {
     }
 public:
     static void open(std::filesystem::path const& path, std::function<void()> changed) {
-        auto data = file::readBinary(path);
+        auto data = file::readBinary(toGeode(path));
         if (!data) return toast("Cannot read file");
         auto p = new EditPopup();
         try {
@@ -806,10 +1082,10 @@ protected:
         m_page->addChild(m_menu, 1);
 
         // tab bar
-        const char* tabs[] = {"Macro", "Players", "Saved", "SuperTools", "Tools"};
-        for (int i = 0; i < 5; i++) {
+        const char* tabs[] = {"Macro", "Players", "Saved", "SuperTools", "Tools", "Render", "Keys"};
+        for (int i = 0; i < 7; i++) {
             bool on = m_tab == i;
-            button(tabs[i], 46.f + i * 67.f, 184.f, 63.f, [this, i] {
+            button(tabs[i], 27.f + i * 51.f, 184.f, 49.f, [this, i] {
                 m_tab = i;
                 refresh();
             }, on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : ccColor3B{235, 235, 235});
@@ -819,7 +1095,64 @@ protected:
         else if (m_tab == 1) playersTab();
         else if (m_tab == 2) savedTab();
         else if (m_tab == 3) superTab();
-        else toolsTab();
+        else if (m_tab == 4) toolsTab();
+        else if (m_tab == 5) renderTab();
+        else keysTab();
+    }
+
+    int m_keyPage = 0;
+
+    void keysTab() {
+#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION < 22090
+        s_bound = [self = Ref(this)] { if (self->getParent()) self->refresh(); };
+        for (int row = 0; row < 5; row++) {
+            int i = m_keyPage * 5 + row;
+            float y = 157.f - row * 24.f;
+            card(180.f, y, 336.f, 22.f);
+            label(BINDS[i].name, 90.f, y, .34f, {255, 255, 255}, 140.f);
+            auto text = s_waiting == i ? std::string("Press a key...") : keyName(saved(BINDS[i].key, 0));
+            button(text.c_str(), 270.f, y, 130.f, [this, i] { s_waiting = i; refresh(); },
+                s_waiting == i ? YELLOW : EDGE);
+        }
+        int v = saved("hack-speed", 50);
+        label(fmt::format("Speedhack x{}", v / 100.f), 90.f, 36.f, .34f, YELLOW, 140.f);
+        for (int d : {-1, 1}) {
+            button(d < 0 ? "-" : "+", 225.f + (d > 0 ? 90.f : 0.f), 36.f, 40.f, [this, v, d] {
+                store("hack-speed", std::clamp(v + d * 5, 5, 500));
+                if (g.speed != 1.f) g.speed = saved("hack-speed", 50) / 100.f;
+                refresh();
+            }, YELLOW);
+        }
+        button("<", 140.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + 2) % 3; refresh(); });
+        label(fmt::format("{} / 3", m_keyPage + 1), 180.f, 14.f, .3f, GREY);
+        button(">", 220.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + 1) % 3; refresh(); });
+        label("Esc = clear", 310.f, 14.f, .26f, GREY, 80.f);
+#else
+        label("Keybinds: Windows 2.207 / 2.208", 180.f, 100.f, .45f, GREY);
+#endif
+    }
+
+    void onClose(CCObject* sender) override {
+        s_waiting = -1;
+        s_bound = nullptr;
+        MozBase::onClose(sender);
+    }
+
+    void renderTab() {
+        bool hd = saved("render-hd", 0) == 1;
+        int fps = saved("render-fps", 60);
+        card(180.f, 110.f, 336.f, 110.f);
+        button(hd ? "1080p" : "720p", 98.f, 145.f, 150.f, [this, hd] { store("render-hd", hd ? 0 : 1); refresh(); });
+        button(fmt::format("{} FPS", fps).c_str(), 262.f, 145.f, 150.f, [this, fps] {
+            store("render-fps", fps == 60 ? 30 : 60);
+            refresh();
+        });
+        button("Render Full Bot", 98.f, 115.f, 150.f, [this] { close(); startRender(); }, YELLOW);
+        button("Stop Render", 262.f, 115.f, 150.f, [] { finishRender("Render saved"); }, RED);
+        button("Frame Counter", 98.f, 85.f, 150.f, [this] { close(); FramePopup::open(); });
+        button("Open Folder", 262.f, 85.f, 150.f, [] { (void)utils::file::openFolder(toGeode(renderDir())); });
+        button("Check Update", 180.f, 30.f, 160.f, [] { checkUpdate(true); });
+        label("Video has no UI and no sound", 180.f, 62.f, .3f, GREY);
     }
 
     void macroTab() {
@@ -908,9 +1241,6 @@ protected:
             stepper("Speed %", "sec-speed", 50, 5, 10, 100, 265.f, 115.f, "Slow speed", "Speed inside the section.");
             stepper("From %", "sec-from", 50, 1, 0, 99, 95.f, 85.f, "From", "Where the slow part starts.");
             stepper("To %", "sec-to", 60, 1, 1, 100, 265.f, 85.f, "To", "Where the slow part ends.");
-            button("Frame Counter", 180.f, 50.f, 200.f, [this] { close(); FramePopup::open(); }, YELLOW);
-            info(292.f, 50.f, "Frame Counter",
-                "Replays your full bot and shifts each click frame by frame to find how many frames work.");
             return;
         }
         static const Tool tools[] = {
@@ -965,6 +1295,7 @@ protected:
                 g.slot[s].empty() ? "empty" : fmt::format("{} inputs", g.slot[s].size())),
                 180.f, y, .38f);
         }
+        button("Show Players 2s", 180.f, 52.f, 160.f, [this] { close(); markPlayers(); });
         button("Swap P1 / P2", 180.f, 30.f, 160.f, [this] {
             stopAnalysis("Analysis stopped");
             std::swap(g.slot[0], g.slot[1]);
@@ -996,9 +1327,9 @@ protected:
         }
         info(354.f, 157.f, "Saved bots",
             "Full Bot: both players. P1 Bot / P2 Bot: one player. Loading P1 then P2 keeps both. .gdr and .gdr.json files from other bots can be put in the folder.");
-        button("Folder", 325.f, 14.f, 52.f, [] { (void)utils::file::openFolder(macroDir()); });
+        button("Folder", 325.f, 14.f, 52.f, [] { (void)utils::file::openFolder(toGeode(macroDir())); });
         std::erase_if(files, [this](std::filesystem::path const& path) {
-            auto stem = utils::string::pathToString(path.stem());
+            auto stem = pathText(path.stem());
             auto has = [&stem](const char* a, const char* b) {
                 return stem.find(a) != std::string::npos || stem.find(b) != std::string::npos;
             };
@@ -1025,7 +1356,7 @@ protected:
             float y = 128.f - row * 27.f;
             auto path = files[i];
             card(180.f, y, 336.f, 24.f);
-            auto name = CCLabelBMFont::create(utils::string::pathToString(path.stem()).c_str(), "chatFont.fnt");
+            auto name = CCLabelBMFont::create(pathText(path.stem()).c_str(), "chatFont.fnt");
             name->setAnchorPoint({0.f, .5f});
             name->setPosition(at(22.f, y));
             name->limitLabelWidth(170.f * KX, .65f, .1f);
@@ -1062,6 +1393,77 @@ static void openMoz() {
     if (auto p = MozPopup::create()) p->show();
 }
 
+#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION < 22090
+static void toggleOpt(const char* key, const char* name) {
+    bool on = !opt(key);
+    Mod::get()->setSavedValue<bool>(key, on);
+    toast(fmt::format("{}: {}", name, on ? "ON" : "OFF"));
+}
+
+static void runBind(int id) {
+    auto pl = PlayLayer::get();
+    if (id == 0) {
+        if (pl && !pl->m_isPaused) pl->pauseGame(false);
+        return openMoz();
+    }
+    if (!pl) return;
+    switch (id) {
+        case 1: {
+            float v = saved("hack-speed", 50) / 100.f;
+            g.speed = g.speed == 1.f ? v : 1.f;
+            toast(fmt::format("Speed x{}", g.speed));
+            break;
+        }
+        case 2: startRecord(0); break;
+        case 3: startRecord(1); break;
+        case 4: startPlay(true, false); break;
+        case 5: startPlay(false, true); break;
+        case 6: startPlay(true, true); break;
+        case 7: stopAnalysis("Analysis stopped"); finishRender("Render saved"); g.mode = Mode::Idle; toast("Stopped"); break;
+        case 8: saveMacro(true, true, "FINAL"); break;
+        case 9: toggleOpt("noclip-all", "Noclip"); break;
+        case 10: toggleOpt("hitboxes", "Hitboxes"); break;
+        case 11: toggleOpt("layout", "Layout (restart level)"); break;
+        case 12: g.stepOnce = true; break;
+        case 13: startRender(); break;
+        case 14: startAnalysis(); break;
+    }
+}
+
+class $modify(CCKeyboardDispatcher) {
+#if GEODE_COMP_GD_VERSION >= 22081
+    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat, double time) {
+        if (this->handle(static_cast<int>(key), down, repeat)) return true;
+        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, time);
+    }
+#else
+    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat) {
+        if (this->handle(static_cast<int>(key), down, repeat)) return true;
+        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat);
+    }
+#endif
+    bool handle(int key, bool down, bool repeat) {
+        if (!down || repeat || key <= 0) return false;
+        if (s_waiting >= 0) {
+            // Escape clears the bind
+            store(BINDS[s_waiting].key, key == static_cast<int>(KEY_Escape) ? 0 : key);
+            s_waiting = -1;
+            if (s_bound) s_bound();
+            return true;
+        }
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene || scene->getChildByType<FLAlertLayer>(0)) return false; // a window is open
+        if (!PlayLayer::get() && !scene->getChildByType<MenuLayer>(0)) return false;
+        for (int i = 0; i < BIND_COUNT; i++)
+            if (saved(BINDS[i].key, 0) == key) {
+                runBind(i);
+                return true;
+            }
+        return false;
+    }
+};
+#endif
+
 static void addMozButton(CCNode* layer, char const* menuID) {
     if (layer->getChildByIDRecursive("moz-button"_spr)) return;
     auto menu = layer->getChildByID(menuID);
@@ -1087,8 +1489,8 @@ static void addMozButton(CCNode* layer, char const* menuID) {
 // the slot the bot is not using in a 2-player level (-1 = none)
 static int unusedSlot(GJBaseGameLayer* l) {
     if (g.mode == Mode::Idle || !l->m_levelSettings->m_twoPlayerMode) return -1;
-    if (!Mod::get()->getSavedValue<bool>("noclip", true)) return -1;
     if (g.mode == Mode::Record) return 1 - g.recSlot;
+    if (!Mod::get()->getSavedValue<bool>("noclip", true)) return -1;
     if (g.playSlot[0] != g.playSlot[1]) return g.playSlot[0] ? 1 : 0;
     return -1;
 }
@@ -1119,6 +1521,11 @@ class $modify(MenuLayer) {
         if (!MenuLayer::init()) return false;
         addMozButton(this, "bottom-menu");
         applyFps();
+        static bool checked = false;
+        if (!checked) {
+            checked = true;
+            checkUpdate(false);
+        }
         return true;
     }
 };
@@ -1160,6 +1567,13 @@ class $modify(CCScheduler) {
             }
         }
         // at 1x leave dt alone so external speedhacks keep working
+        if (rd.on && running) {
+            float step = 1.f / rd.fps;
+            CCScheduler::update(step);
+            captureFrame();
+            if (rd.tail >= 0.f && (rd.tail -= step) < 0.f) finishRender("Render saved: " + pathText(rd.file.filename()));
+            return;
+        }
         CCScheduler::update(running && mine != 1.f ? dt * mine : dt);
     }
 };
@@ -1390,6 +1804,9 @@ class $modify(MozPlayLayer, PlayLayer) {
         int hidden = -1;        // player slot currently hidden
         CCMenu* step = nullptr;
         std::vector<GameObject*> solid;   // objects that have a hitbox
+        std::vector<GameObject*> removed; // layout mode: decoration and no-touch
+        CCDrawNode* outline = nullptr;    // hitboxes of hidden objects
+        CCDrawNode* floor = nullptr;      // flat ground
         CCDrawNode* draw = nullptr;
         std::vector<CCRect> trail;
         CCLayerColor* flat = nullptr;
@@ -1456,11 +1873,13 @@ class $modify(MozPlayLayer, PlayLayer) {
             object->m_isHide = true; // visible in the editor only
             return;
         }
-        if (type == GameObjectType::Decoration) {
-            if (opt("layout")) object->m_isHide = true;
+        if (m_fields->layout && (type == GameObjectType::Decoration || object->m_isNoTouch)) {
+            object->m_isHide = true;
+            m_fields->removed.push_back(object);
             return;
         }
-        if (type == GameObjectType::Modifier) return;
+        if (type == GameObjectType::Decoration || type == GameObjectType::Modifier) return;
+        if (m_fields->layout) object->m_isHide = false;
         m_fields->solid.push_back(object);
         if (type == GameObjectType::GravityPad) s_bluePads.push_back(object);
         if (type == GameObjectType::GravityRing) s_blueOrbs.push_back(object);
@@ -1481,8 +1900,26 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (!m_fields->layout) return;
         auto color = swatch("lay-obj", 3);
         bool keep = opt("lay-keep");
+        for (auto o : m_fields->removed) o->setVisible(false);
+        auto outline = m_fields->outline;
+        if (outline) outline->clear();
+        float px = m_player1 ? m_player1->getPositionX() : 0.f;
+        ccColor4F line{color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f};
         for (auto o : m_fields->solid) {
-            if (!o->getParent() || (keep && isOrbOrPortal(o))) continue;
+            auto type = o->m_objectType;
+            bool block = type == GameObjectType::Solid;
+            bool hazard = type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard;
+            // outline blocks and hazards so invisible ones are seen too
+            if (outline && (block || hazard) && !o->m_isGroupDisabled && std::abs(o->getPositionX() - px) < 700.f) {
+                auto r = o->getObjectRect();
+                CCPoint v[4] = {{r.getMinX(), r.getMinY()}, {r.getMinX(), r.getMaxY()},
+                                {r.getMaxX(), r.getMaxY()}, {r.getMaxX(), r.getMinY()}};
+                outline->drawPolygon(v, 4, {0.f, 0.f, 0.f, 0.f}, .5f, hazard ? ccColor4F{1.f, .25f, .25f, 1.f} : line);
+            }
+            if (!o->getParent()) continue;
+            o->setVisible(true);
+            o->setOpacity(255);
+            if (keep && isOrbOrPortal(o)) continue;
             o->setObjectColor(color);
             if (o->m_colorSprite) o->m_colorSprite->setColor(color);
             if (o->m_glowSprite) o->m_glowSprite->setVisible(false);
@@ -1490,11 +1927,26 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (m_background) m_background->setVisible(false);
         if (m_middleground) m_middleground->setVisible(false);
         if (m_fields->flat) m_fields->flat->setColor(swatch("lay-bg", 0));
+
+        // plain ground instead of the textured one
+        auto floor = m_fields->floor;
+        if (!floor) return;
+        floor->clear();
         auto ground = swatch("lay-ground", 1);
+        ccColor4F fill{ground.r / 255.f, ground.g / 255.f, ground.b / 255.f, 1.f};
+        auto win = CCDirector::get()->getWinSize();
         for (auto layer : {m_groundLayer, m_groundLayer2}) {
             if (!layer) continue;
-            layer->updateGround01Color(ground);
-            layer->updateGround02Color(ground);
+            bool top = layer == m_groundLayer2;
+            bool shown = layer->isVisible() || layer->getTag() == 7001;
+            if (layer->isVisible()) layer->setTag(7001);
+            layer->setVisible(false);
+            if (!shown) continue;
+            float y = layer->getPositionY();
+            float from = top ? y : 0.f, to = top ? win.height : y;
+            if (to <= from) continue;
+            CCPoint v[4] = {{0.f, from}, {0.f, to}, {win.width, to}, {win.width, from}};
+            floor->drawPolygon(v, 4, fill, .5f, {1.f, 1.f, 1.f, 1.f});
         }
     }
 
@@ -1552,6 +2004,14 @@ class $modify(MozPlayLayer, PlayLayer) {
             auto flat = CCLayerColor::create({40, 125, 255, 255});
             this->addChild(flat, -100);
             m_fields->flat = flat;
+            auto outline = CCDrawNode::create();
+            m_objectLayer->addChild(outline, 999);
+            m_fields->outline = outline;
+            if (m_groundLayer && m_groundLayer->getParent()) {
+                auto floor = CCDrawNode::create();
+                m_groundLayer->getParent()->addChild(floor, m_groundLayer->getZOrder());
+                m_fields->floor = floor;
+            }
         }
         auto draw = CCDrawNode::create();
         m_objectLayer->addChild(draw, 1000);
@@ -1611,12 +2071,12 @@ class $modify(MozPlayLayer, PlayLayer) {
     void updateHud(float) {
         std::string text;
         if (!Mod::get()->getSavedValue<bool>("hud", true)) {}
-        else if (g.mode == Mode::Record) text = fmt::format("REC P{}", g.recSlot + 1);
+        else if (g.mode == Mode::Record) {}
         else if (g.mode == Mode::Play) text = "PLAY";
-        if (opt("noclip-all") && Mod::get()->getSavedValue<bool>("hud", true))
+        if (g.mode != Mode::Record && opt("noclip-all") && Mod::get()->getSavedValue<bool>("hud", true))
             text += fmt::format("  NOCLIP hits: {}", g.deaths);
         if (an.on) text = fmt::format("ANALYZING {}/{}", an.i + 1, an.clicks.size());
-        if (opt("deathinfo") && !g.death.empty()) text += "  " + g.death;
+        if (g.mode != Mode::Record && opt("deathinfo") && !g.death.empty()) text += "  " + g.death;
         if (m_fields->hud) m_fields->hud->setString(text.c_str());
         if (m_fields->step) m_fields->step->setVisible(opt("frameadv"));
     }
@@ -1669,7 +2129,7 @@ class $modify(MozPlayLayer, PlayLayer) {
                 g.slow = saved("sec-speed", 50) / 100.f;
         }
         if (auto label = m_fields->clicks) {
-            if (opt("overlay")) {
+            if (opt("overlay") && g.mode != Mode::Record) {
                 int frame = curFrame(this);
                 std::erase_if(g.presses, [frame](int f) { return f > frame || f <= frame - macroTps(); });
                 label->setString(fmt::format("{}  CPS {}  F {}", g.pressed ? "[CLICK]" : "[     ]",
@@ -1730,6 +2190,7 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (object != m_anticheatSpike)
             g.death = g.lastClick < 0 ? fmt::format("Died {:.2f}%", this->getCurrentPercent())
                 : fmt::format("Died {:.2f}%, {}f after click", this->getCurrentPercent(), curFrame(this) - g.lastClick);
+        if (rd.on) finishRender("Bot died, render stopped");
         bool test = m_isTestMode;
         if (m_fields->noclipped || toolsActive()) m_isTestMode = true;
         PlayLayer::destroyPlayer(player, object);
@@ -1762,6 +2223,7 @@ class $modify(MozPlayLayer, PlayLayer) {
                 m_player2->m_yVelocity = it->second.second;
             }
         }
+        if (rd.pending && g.mode == Mode::Play) { rd.pending = false; rd.on = true; }
         if (g.mode == Mode::Idle) return;
 
         int frame = m_checkpointArray && m_checkpointArray->count() ? curFrame(this) : 0;
@@ -1810,6 +2272,7 @@ class $modify(MozPlayLayer, PlayLayer) {
             if (Mod::get()->getSavedValue<bool>("autosave", true))
                 saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
         }
+        if (rd.on) rd.tail = 3.f; // keep the end screen in the video
         g.mode = Mode::Idle;
         bool test = m_isTestMode;
         if (m_fields->noclipped || toolsActive()) m_isTestMode = true;
@@ -1818,6 +2281,7 @@ class $modify(MozPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
+        finishRender("Render saved");
         stopAnalysis("Analysis stopped");
         g.mode = Mode::Idle;
         PlayLayer::onQuit();
