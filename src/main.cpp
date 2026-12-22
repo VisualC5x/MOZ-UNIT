@@ -78,7 +78,7 @@ struct MozInput : gdr::Input {
     }
 };
 
-struct Pt { int frame; float x, y; double vel; };
+struct Pt { int frame; float x, y; double vel; float rot = -100000.f; }; // rot unset in old files
 
 struct MozMacro : gdr::Replay<MozMacro, MozInput> {
     std::vector<Pt> path[2];
@@ -89,8 +89,9 @@ struct MozMacro : gdr::Replay<MozMacro, MozInput> {
         auto& all = obj["mozpath"];
         for (size_t sl = 0; sl < 2 && sl < all.size(); sl++)
             for (auto& e : all[sl])
-                if (e.is_array() && e.size() == 4)
-                    path[sl].push_back({e[0].get<int>(), e[1].get<float>(), e[2].get<float>(), e[3].get<double>()});
+                if (e.is_array() && e.size() >= 4)
+                    path[sl].push_back({e[0].get<int>(), e[1].get<float>(), e[2].get<float>(), e[3].get<double>(),
+                        e.size() > 4 ? e[4].get<float>() : -100000.f});
     }
     gdr::json::object_t saveExtension() const override {
         gdr::json::object_t obj;
@@ -98,7 +99,7 @@ struct MozMacro : gdr::Replay<MozMacro, MozInput> {
         auto all = gdr::json::array();
         for (int sl = 0; sl < 2; sl++) {
             auto list = gdr::json::array();
-            for (auto const& p : path[sl]) list.push_back({p.frame, p.x, p.y, p.vel});
+            for (auto const& p : path[sl]) list.push_back({p.frame, p.x, p.y, p.vel, p.rot});
             all.push_back(list);
         }
         obj["mozpath"] = all;
@@ -225,6 +226,21 @@ static int curFrame(GJBaseGameLayer* l) {
     return static_cast<int>(l->m_gameState.m_currentProgress);
 }
 
+// Frame Fix: the replayed player is locked onto the recorded path, on any level
+static bool pathMode() {
+    return g.mode == Mode::Play && !an.on && frameOffset() == 0 &&
+        Mod::get()->getSavedValue<bool>("framefix", true);
+}
+
+// is this icon (0 = P1, 1 = P2) being carried by the path right now?
+static bool pathLocked(GJBaseGameLayer* l, int sl) {
+    if (!pathMode()) return false;
+    int own = l->m_levelSettings->m_twoPlayerMode ? sl : 0;
+    auto const& path = g.path[sl];
+    int frame = curFrame(l);
+    return g.playSlot[own] && !path.empty() && frame >= path.front().frame && frame <= path.back().frame + 1;
+}
+
 // inputs are stamped with the same clock the playback reads them with
 static int recFrame(GJBaseGameLayer* l) { return g.inTick ? g.tickFrame : curFrame(l); }
 
@@ -240,14 +256,18 @@ static int reach(std::vector<MozInput> const& v, std::vector<Pt> const& path) {
 static bool useBest(int sl) {
     auto pl = PlayLayer::get();
     if (pl && pl->m_isPracticeMode && !g.slot[sl].empty()) return false;
+    if (g.simple)
+        return std::max(reach(g.best[0], g.bestPath[0]), reach(g.best[1], g.bestPath[1])) >
+            std::max(reach(g.slot[0], g.path[0]), reach(g.slot[1], g.path[1]));
     return reach(g.best[sl], g.bestPath[sl]) > reach(g.slot[sl], g.path[sl]);
 }
 static std::vector<MozInput> const& kept(int sl) { return useBest(sl) ? g.best[sl] : g.slot[sl]; }
 static std::vector<Pt> const& keptPath(int sl) { return useBest(sl) ? g.bestPath[sl] : g.path[sl]; }
 
 static void keepBest(bool a, bool b) {
+    bool const use[2] = {a && useBest(0), b && useBest(1)}; // decided before anything is copied
     for (int sl = 0; sl < 2; sl++)
-        if ((sl ? b : a) && useBest(sl)) {
+        if (use[sl]) {
             g.slot[sl] = g.best[sl];
             g.path[sl] = g.bestPath[sl];
         }
@@ -344,10 +364,11 @@ static std::filesystem::path saveMacro(bool a, bool b, std::string const& tag) {
     if (a) m.path[0] = keptPath(0);
     // outside 2-player levels the second dual icon follows the first one
     if (b || (a && kept(1).empty())) m.path[1] = keptPath(1);
-    if (m.inputs.empty()) { toast("Nothing to save"); return {}; }
+    if (m.inputs.empty() && m.path[0].empty() && m.path[1].empty()) { toast("Nothing to save"); return {}; }
     m.gameVersion = GEODE_COMP_GD_VERSION / 10000.f;
     m.framerate = static_cast<float>(macroTps());
-    m.duration = m.inputs.back().frame / m.framerate;
+    m.duration = std::max({lastFrame(m.inputs), m.path[0].empty() ? 0 : m.path[0].back().frame,
+        m.path[1].empty() ? 0 : m.path[1].back().frame, 0}) / m.framerate;
     m.levelInfo.id = g.levelID < 0 ? 0 : g.levelID;
     m.levelInfo.name = g.levelName.empty() ? "level" : g.levelName;
     std::string title;
@@ -491,7 +512,8 @@ static bool startPlay(bool a, bool b) {
     stopAnalysis("Analysis stopped");
     if (!PlayLayer::get()) return toast("Enter a level first"), false;
     keepBest(a || b, b);
-    if ((!a || g.slot[0].empty()) && (!b || g.slot[1].empty())) return toast("Macro is empty"), false;
+    if ((!a || (g.slot[0].empty() && g.path[0].empty())) && (!b || (g.slot[1].empty() && g.path[1].empty())))
+        return toast("Macro is empty"), false;
     releaseBot();
     clearQueue();
     g.mode = Mode::Play;
@@ -1595,7 +1617,7 @@ protected:
         toggle("FPS Bypass", "fps-on", 95.f, 123.f, false,
             "Asks the game for the FPS set on the right. VSync or your screen may still limit it.");
         stepper("FPS", "fps", 240, 30, 60, 960, 265.f, 123.f, "FPS value", "Frame rate used by FPS Bypass.");
-        toggle("Auto Save", "autosave", 95.f, 94.f, true, "Saves your recording when you finish the level.");
+        toggle("Auto Save", "autosave", 95.f, 94.f, true, "Saves your recording when you finish or leave the level.");
         toggle("Position Fix", "posfix", 265.f, 94.f, true, "Puts the player back on the recorded position at every click so the replay does not drift.");
         toggle("HUD Label", "hud", 95.f, 65.f, true, "Shows REC, PLAY, noclip hits and death info in the top left corner.");
         toggle("Hide Other", "noclip", 265.f, 65.f, true, "2-player levels: the player the bot is not using is hidden and cannot die.");
@@ -2202,8 +2224,10 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         while (g.next < g.queue.size() && static_cast<int>(g.queue[g.next].frame) + offset <= frame) {
             auto const& in = g.queue[g.next++];
             if (g.lead && !in.player2 && m_gameState.m_isDualMode) continue;
+            // a dual macro on a normal level: P1 keeps its own clicks only
+            if (in.player2 && !m_levelSettings->m_twoPlayerMode && g.playSlot[0] && !g.slot[0].empty()) continue;
             auto p = in.player2 ? m_player2 : m_player1;
-            if (in.fix && p && !p->m_isDead && offset == 0 && (!in.player2 || m_gameState.m_isDualMode) && closeTo(p, in.x, in.y) && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
+            if (in.fix && p && !p->m_isDead && offset == 0 && (!in.player2 || m_gameState.m_isDualMode) && (pathMode() || closeTo(p, in.x, in.y)) && (!an.on || an.d == 0 || g.next - 1 < an.clicks[an.i]) && Mod::get()->getSavedValue<bool>("posfix", true)) { // position / velocity fix
                 p->m_position = CCPoint{in.x, in.y};
                 p->setPosition(CCPoint{in.x, in.y});
                 p->m_yVelocity = in.vel;
@@ -2330,16 +2354,26 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
             auto& path = g.path[sl];
             if (g.mode == Mode::Record) {
                 if (!g.simple && own != g.recSlot && !(g.fillP1 && own == 0)) continue;
-                Pt now{frame, p->m_position.x, p->m_position.y, p->m_yVelocity};
+                Pt now{frame, p->m_position.x, p->m_position.y, p->m_yVelocity, p->getRotation()};
                 if (!path.empty() && path.back().frame == frame) path.back() = now;
                 else if (path.empty() || path.back().frame < frame) path.push_back(now);
             } else if (g.playSlot[own] && frameOffset() == 0 && Mod::get()->getSavedValue<bool>("framefix", true)) {
                 auto it = std::lower_bound(path.begin(), path.end(), frame,
                     [](Pt const& a, int f) { return a.frame < f; });
-                if (it == path.end() || it->frame != frame || !closeTo(p, it->x, it->y)) continue;
-                p->m_position = CCPoint{it->x, it->y};
-                p->setPosition(CCPoint{it->x, it->y});
-                p->m_yVelocity = it->vel;
+                if (it == path.end() || (it->frame != frame && it == path.begin())) continue;
+                Pt to = *it;
+                if (to.frame != frame) { // a converted TPS leaves gaps between points
+                    auto const& from = *(it - 1);
+                    float t = static_cast<float>(frame - from.frame) / static_cast<float>(to.frame - from.frame);
+                    to.x = from.x + (to.x - from.x) * t;
+                    to.y = from.y + (to.y - from.y) * t;
+                    to.vel = from.vel;
+                    to.rot = from.rot;
+                }
+                p->m_position = CCPoint{to.x, to.y};
+                p->setPosition(CCPoint{to.x, to.y});
+                p->m_yVelocity = to.vel;
+                if (to.rot > -99999.f) p->setRotation(to.rot);
             }
         }
     }
@@ -2801,6 +2835,11 @@ class $modify(MozPlayLayer, PlayLayer) {
             an.died = true; // next attempt starts from postUpdate
             return;
         }
+        if (object != m_anticheatSpike && (player == m_player1 || player == m_player2) &&
+            pathLocked(this, player == m_player2 ? 1 : 0)) {
+            m_fields->noclipped = true;
+            return;
+        }
         int slot = unusedSlot(this);
         if (slot >= 0 && object != m_anticheatSpike &&
             player == (slot ? m_player2 : m_player1)) {
@@ -2860,7 +2899,14 @@ class $modify(MozPlayLayer, PlayLayer) {
         if (g.mode == Mode::Idle) return;
 
         int frame = m_checkpointArray && m_checkpointArray->count() ? curFrame(this) : 0;
-        if (g.mode == Mode::Record && frame == 0)
+        if (g.mode == Mode::Record && frame == 0 && g.simple) {
+            if (std::max(reach(g.slot[0], g.path[0]), reach(g.slot[1], g.path[1])) >
+                std::max(reach(g.best[0], g.bestPath[0]), reach(g.best[1], g.bestPath[1])))
+                for (int sl = 0; sl < 2; sl++) {
+                    g.best[sl] = g.slot[sl];
+                    g.bestPath[sl] = g.path[sl];
+                }
+        } else if (g.mode == Mode::Record && frame == 0)
             for (int sl = 0; sl < 2; sl++) {
                 bool mine = g.simple || sl == g.recSlot || (sl == 1 && !m_levelSettings->m_twoPlayerMode);
                 if (mine && reach(g.slot[sl], g.path[sl]) > reach(g.best[sl], g.bestPath[sl])) {
@@ -2935,6 +2981,11 @@ class $modify(MozPlayLayer, PlayLayer) {
     void onQuit() {
         finishRender("Render saved");
         stopAnalysis("Analysis stopped");
+        // an unfinished recording is kept too
+        if (g.mode == Mode::Record && Mod::get()->getSavedValue<bool>("autosave", true)) {
+            if (g.simple) saveMacro(true, true, "FINAL");
+            else saveMacro(g.recSlot == 0, g.recSlot == 1, g.recSlot ? "P2_auto" : "P1_auto");
+        }
         g.mode = Mode::Idle;
         PlayLayer::onQuit();
     }

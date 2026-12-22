@@ -8,6 +8,10 @@
 - Menu background: a soft gradient in the theme color over a solid background (the see-through blur is gone)
 
 ### Fixed
+- Frame Fix follows the exact recorded path (position and rotation) with no distance limit, also on other levels
+- Macros with a path but no clicks can be saved and played
+- Simple Macro keeps both players from the same attempt after a death
+- Auto Save also saves when you leave a level mid-recording
 - Clicks queued by other mods for a bot-controlled player are removed before the game sees them
 - Windows build error on all three versions
 - Swift Click together with Scarlet Utils Maintain Gravity no longer spams clicks
