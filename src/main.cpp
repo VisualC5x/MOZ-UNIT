@@ -200,44 +200,6 @@ static CCLayerGradient* shade(CCSize size, ccColor4B top, ccColor4B bottom, CCPo
     return l;
 }
 
-// picture of the screen shrunk twice: stretched back it looks blurred
-static CCSprite* blurred(CCRect const& area) {
-    auto scene = CCDirector::get()->getRunningScene();
-    if (!scene) return nullptr;
-    auto win = CCDirector::get()->getWinSize();
-    auto shrink = [](CCNode* node, CCSize size) -> CCRenderTexture* {
-        auto rt = CCRenderTexture::create(static_cast<int>(size.width), static_cast<int>(size.height),
-            kCCTexture2DPixelFormat_RGBA8888, 0x88F0 /* GL_DEPTH24_STENCIL8 */);
-        if (!rt) return nullptr;
-        rt->beginWithClear(0.f, 0.f, 0.f, 1.f);
-        node->visit();
-        rt->end();
-        return rt;
-    };
-    auto full = shrink(scene, win);
-    if (!full) return nullptr;
-    auto part = [](CCRenderTexture* rt, float scale) {
-        auto spr = CCSprite::createWithTexture(rt->getSprite()->getTexture(),
-            {CCPointZero, rt->getSprite()->getTexture()->getContentSize()});
-        spr->setFlipY(true);
-        spr->setAnchorPoint({0.f, 0.f});
-        spr->setScale(scale);
-        spr->setBlendFunc({GL_ONE, GL_ZERO});
-        return spr;
-    };
-    CCSize half{win.width / 4, win.height / 4}, tiny{win.width / 12, win.height / 12};
-    auto mid = shrink(part(full, .25f), half);
-    if (!mid) return nullptr;
-    // not named "small": Windows headers define that word as a macro
-    auto blur = shrink(part(mid, 1.f / 3.f), tiny);
-    if (!blur) return nullptr;
-    auto spr = CCSprite::createWithTexture(blur->getSprite()->getTexture(),
-        {area.origin.x / 12, area.origin.y / 12, area.size.width / 12, area.size.height / 12});
-    spr->setFlipY(true);
-    spr->setScale(12.f);
-    return spr;
-}
-
 // frame window analyzer: replays the macro with one click shifted at a time
 struct Mark { CCPoint pos; int frame = 0; int window = 0; bool p2 = false; };
 struct Analyzer {
@@ -1052,18 +1014,10 @@ protected:
         m_title->setColor(YELLOW);
         m_bgSprite->setVisible(false);
         CCPoint mid{w / 2, h / 2};
-        auto win = CCDirector::get()->getWinSize();
         CCSize in{w - 6.f, h - 6.f};
-        if (auto glass = blurred({{(win.width - in.width) / 2, (win.height - in.height) / 2}, in})) {
-            glass->setPosition(mid);
-            m_mainLayer->addChild(glass, -5);
-        }
-        auto rim = box({w, h}, {190, 190, 200}, mid);
-        rim->setOpacity(45);
-        m_mainLayer->addChild(rim, -4);
-        auto tint = box(in, {25, 25, 25}, mid);
-        tint->setOpacity(170);
-        m_mainLayer->addChild(tint, -3);
+        // solid panel: nothing behind the menu shows through
+        m_mainLayer->addChild(box({w, h}, EDGE, mid), -4);
+        m_mainLayer->addChild(box(in, {25, 25, 25}, mid), -3);
         m_mainLayer->addChild(shade({w - 10.f, h - 10.f}, {45, 45, 45, 80}, {0, 0, 0, 120}, mid), -2);
         // soft diagonal gradient: accent color in the top left, fading out to the bottom right
         m_glow = CCLayerGradient::create({YELLOW.r, YELLOW.g, YELLOW.b, 55}, {YELLOW.r, YELLOW.g, YELLOW.b, 0}, {.7f, -1.f});

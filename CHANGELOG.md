@@ -4,7 +4,7 @@
 - The menu opens again on the tab you left
 - StartPos Switch: Q and E keys on PC
 - The HUD shows playback progress (PLAY sent/total)
-- Menu background: a soft gradient in the theme color over the frosted glass
+- Menu background: a soft gradient in the theme color over a solid background (the see-through blur is gone)
 
 ### Fixed
 - Clicks queued by other mods for a bot-controlled player are removed before the game sees them
