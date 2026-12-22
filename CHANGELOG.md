@@ -1,11 +1,11 @@
 ## What's New
 
 ### Added
-- Render tab: export your bot as an MP4 video without game UI (2.208, requires FFmpeg API)
-- Keys tab: custom keybinds for bot and tool actions (Windows, 2.207 and 2.208)
+- Render tab: export your bot as an MP4 video without game UI on 2.207, 2.208 and 2.209
+- Keys tab: custom keybinds for bot and tool actions (Windows)
 - Show Players button that marks P1 and P2 for 2 seconds
 - In-game update checker and one-click update
-- 2.209 build
+- 2.209 build with render, keybinds and StartPos Switch
 
 ### Changed
 - Smaller, black menu layout
@@ -18,8 +18,14 @@
 - Frame Counter not returning results
 - Build errors on Windows and Android
 
-### Not available on 2.209 yet
-- Video rendering, keybinds and StartPos Switch
+### Render requirements
+| Version | Windows | Android |
+| --- | --- | --- |
+| 2.207 | ffmpeg.exe | FFmpeg API mod |
+| 2.208 | FFmpeg API mod | FFmpeg API mod |
+| 2.209 | ffmpeg.exe | FFmpeg API 2.2.0, installed manually |
+
+Put ffmpeg.exe in the mod's save folder or add it to PATH.
 
 ### Downloads
 Each file supports both Windows and Android (64-bit).

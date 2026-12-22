@@ -6,7 +6,9 @@
 #include <Geode/modify/MenuLayer.hpp>
 #include <Geode/modify/CCScheduler.hpp>
 #include <Geode/modify/PlayerObject.hpp>
-#if GEODE_COMP_GD_VERSION < 22090
+#if GEODE_COMP_GD_VERSION >= 22090
+#include <Geode/utils/Keyboard.hpp>
+#else
 #include <Geode/modify/CCKeyboardDispatcher.hpp>
 #endif
 #include <Geode/utils/web.hpp>
@@ -42,7 +44,13 @@ static std::string pathText(std::filesystem::path const& p) {
     return std::string(u.begin(), u.end());
 }
 
-#if GEODE_COMP_GD_VERSION == 22081
+// video encoder: ffmpeg.exe on Windows 2.207 / 2.209, the FFmpeg API mod elsewhere
+#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION != 22081
+#define MOZ_FFMPEG_EXE
+#include <Windows.h>
+#elif GEODE_COMP_GD_VERSION >= 22090
+#include "ffmpeg/events.hpp"
+#else
 #include <eclipse.ffmpeg-api/include/events.hpp>
 #endif
 
@@ -431,7 +439,9 @@ static struct Render {
     GLuint fbo = 0, tex = 0;
     std::vector<uint8_t> pixels;
     std::filesystem::path file;
-#if GEODE_COMP_GD_VERSION == 22081
+#ifdef MOZ_FFMPEG_EXE
+    HANDLE pipe = nullptr, process = nullptr;
+#else
     std::unique_ptr<ffmpeg::events::Recorder> rec;
 #endif
 } rd;
@@ -442,14 +452,101 @@ static std::filesystem::path renderDir() {
     return dir;
 }
 
+#ifdef MOZ_FFMPEG_EXE
+static void videoClose() {
+    if (rd.pipe) CloseHandle(rd.pipe);
+    if (rd.process) {
+        WaitForSingleObject(rd.process, 30000); // ffmpeg finishes the file
+        CloseHandle(rd.process);
+    }
+    rd.pipe = rd.process = nullptr;
+}
+
+static std::string videoOpen(bool hd) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE read = nullptr, write = nullptr;
+    if (!CreatePipe(&read, &write, &sa, 0)) return "Could not start FFmpeg";
+    SetHandleInformation(write, HANDLE_FLAG_INHERIT, 0);
+
+    // ffmpeg.exe next to the mod's saves wins, otherwise the one in PATH
+    auto local = toStd(Mod::get()->getSaveDir()) / "ffmpeg.exe";
+    std::error_code ec;
+    std::wstring exe = std::filesystem::exists(local, ec) ? local.wstring() : std::wstring(L"ffmpeg.exe");
+    std::wstring cmd = L"\"" + exe + L"\" -y -loglevel quiet -f rawvideo -pix_fmt rgba -s "
+        + std::to_wstring(rd.w) + L"x" + std::to_wstring(rd.h) + L" -r " + std::to_wstring(rd.fps)
+        + L" -i - -vf vflip -c:v libx264 -preset veryfast -pix_fmt yuv420p -b:v "
+        + (hd ? L"20M" : L"10M") + L" \"" + rd.file.wstring() + L"\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = read;
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(read);
+    if (!ok) {
+        CloseHandle(write);
+        return "ffmpeg.exe not found";
+    }
+    CloseHandle(pi.hThread);
+    rd.pipe = write;
+    rd.process = pi.hProcess;
+    return "";
+}
+
+static bool videoWrite() {
+    size_t done = 0;
+    while (done < rd.pixels.size()) {
+        DWORD n = 0;
+        if (!WriteFile(rd.pipe, rd.pixels.data() + done, static_cast<DWORD>(rd.pixels.size() - done), &n, nullptr) || !n)
+            return false;
+        done += n;
+    }
+    return true;
+}
+#else
+// FFmpeg API 1.x returns bool, 2.x returns Result
+template <class T> static bool worked(T const& r) {
+    if constexpr (std::is_same_v<T, bool>) return r;
+    else return r.isOk();
+}
+
+static void videoClose() {
+    if (rd.rec) rd.rec->stop();
+    rd.rec.reset();
+}
+
+static std::string videoOpen(bool hd) {
+    auto codecs = ffmpeg::events::Recorder::getAvailableCodecs();
+    std::string codec;
+    for (auto want : {"libx264", "h264_mediacodec", "h264_nvenc", "mpeg4"})
+        if (std::find(codecs.begin(), codecs.end(), want) != codecs.end()) { codec = want; break; }
+    if (codec.empty()) return "Install the FFmpeg API mod";
+
+    ffmpeg::RenderSettings set;
+    set.m_pixelFormat = ffmpeg::PixelFormat::RGB0;
+    set.m_codec = codec;
+    set.m_bitrate = hd ? 20000000 : 10000000;
+    set.m_width = rd.w;
+    set.m_height = rd.h;
+    set.m_fps = rd.fps;
+    set.m_outputFile = rd.file;
+    rd.rec = std::make_unique<ffmpeg::events::Recorder>();
+    if (!worked(rd.rec->init(set))) {
+        rd.rec.reset();
+        return "Could not start FFmpeg";
+    }
+    return "";
+}
+
+static bool videoWrite() { return rd.rec && worked(rd.rec->writeFrame(rd.pixels)); }
+#endif
+
 static void finishRender(std::string const& msg) {
     rd.pending = false;
     if (!rd.on) return;
     rd.on = false;
-#if GEODE_COMP_GD_VERSION == 22081
-    if (rd.rec) rd.rec->stop();
-    rd.rec.reset();
-#endif
+    videoClose();
     if (rd.fbo) glDeleteFramebuffers(1, &rd.fbo);
     if (rd.tex) ccGLDeleteTexture(rd.tex);
     rd.fbo = rd.tex = 0;
@@ -460,7 +557,6 @@ static void finishRender(std::string const& msg) {
 }
 
 static void startRender() {
-#if GEODE_COMP_GD_VERSION == 22081
     if (rd.on || rd.pending) return toast("Already rendering");
     if (!PlayLayer::get()) return toast("Enter a level first");
     if (g.slot[0].empty() && g.slot[1].empty()) return toast("Record or load a bot first");
@@ -469,44 +565,23 @@ static void startRender() {
     rd.h = hd ? 1080 : 720;
     rd.fps = saved("render-fps", 60);
 
-    auto codecs = ffmpeg::events::Recorder::getAvailableCodecs();
-    std::string codec;
-    for (auto want : {"libx264", "h264_mediacodec", "h264_nvenc", "mpeg4"})
-        if (std::find(codecs.begin(), codecs.end(), want) != codecs.end()) { codec = want; break; }
-    if (codec.empty()) return toast("FFmpeg API: no video codec found");
-
-    ffmpeg::RenderSettings set;
-    set.m_pixelFormat = ffmpeg::PixelFormat::RGB0;
-    set.m_codec = codec;
-    set.m_bitrate = hd ? 20000000 : 10000000;
-    set.m_width = rd.w;
-    set.m_height = rd.h;
-    set.m_fps = rd.fps;
     std::error_code ec;
     int n = 1;
     do rd.file = renderDir() / fmt::format("level {} ({}).mp4", g.levelID, n++);
     while (std::filesystem::exists(rd.file, ec));
-    set.m_outputFile = rd.file;
 
-    rd.rec = std::make_unique<ffmpeg::events::Recorder>();
-    if (!rd.rec->isValid() || rd.rec->init(set).isErr()) {
-        rd.rec.reset();
-        return toast("Could not start FFmpeg");
-    }
-    if (!startPlay(true, true)) { rd.rec->stop(); rd.rec.reset(); return; }
+    auto error = videoOpen(hd);
+    if (!error.empty()) return toast(error);
+    if (!startPlay(true, true)) return videoClose();
     g.speed = 1.f;
     rd.tail = -1.f;
     rd.pending = true; // capture starts when the level restarts
-#else
-    toast("Render needs GD 2.2081");
-#endif
 }
 
 static void captureFrame() {
-#if GEODE_COMP_GD_VERSION == 22081
     auto director = CCDirector::get();
     auto pl = PlayLayer::get();
-    if (!pl || !rd.rec) return;
+    if (!pl) return;
     GLint oldFbo = 0, view[4];
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &oldFbo);
     glGetIntegerv(GL_VIEWPORT, view);
@@ -537,8 +612,7 @@ static void captureFrame() {
     glReadPixels(0, 0, rd.w, rd.h, GL_RGBA, GL_UNSIGNED_BYTE, rd.pixels.data());
     glBindFramebuffer(GL_FRAMEBUFFER, oldFbo);
     glViewport(view[0], view[1], view[2], view[3]);
-    if (rd.rec->writeFrame(rd.pixels).isErr()) finishRender("Render failed");
-#endif
+    if (!videoWrite()) finishRender("Render failed");
 }
 
 // hides the pause menu for 2 seconds and tags each player
@@ -651,7 +725,8 @@ static void checkUpdate(bool manual) {
             return;
         }
         auto root = json.unwrap();
-        auto tag = root["tag_name"].asString().unwrapOr("");
+        auto title = root["name"].asString().unwrapOr("");
+        auto tag = title.substr(title.find_last_of(' ') + 1); // "MOZ Unit v1.6.12"
         auto latest = VersionInfo::parse(tag);
         std::string url;
         if (auto assets = root["assets"].asArray())
@@ -1103,7 +1178,7 @@ protected:
     int m_keyPage = 0;
 
     void keysTab() {
-#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION < 22090
+#ifdef GEODE_IS_WINDOWS
         s_bound = [self = Ref(this)] { if (self->getParent()) self->refresh(); };
         for (int row = 0; row < 5; row++) {
             int i = m_keyPage * 5 + row;
@@ -1128,7 +1203,7 @@ protected:
         button(">", 220.f, 14.f, 40.f, [this] { s_waiting = -1; m_keyPage = (m_keyPage + 1) % 3; refresh(); });
         label("Esc = clear", 310.f, 14.f, .26f, GREY, 80.f);
 #else
-        label("Keybinds: Windows 2.207 / 2.208", 180.f, 100.f, .45f, GREY);
+        label("Keybinds are for PC", 180.f, 100.f, .45f, GREY);
 #endif
     }
 
@@ -1393,7 +1468,7 @@ static void openMoz() {
     if (auto p = MozPopup::create()) p->show();
 }
 
-#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION < 22090
+#ifdef GEODE_IS_WINDOWS
 static void toggleOpt(const char* key, const char* name) {
     bool on = !opt(key);
     Mod::get()->setSavedValue<bool>(key, on);
@@ -1430,38 +1505,47 @@ static void runBind(int id) {
     }
 }
 
+static bool handleKey(int key, bool down, bool repeat) {
+    if (!down || repeat || key <= 0) return false;
+    if (s_waiting >= 0) {
+        // Escape clears the bind
+        store(BINDS[s_waiting].key, key == static_cast<int>(KEY_Escape) ? 0 : key);
+        s_waiting = -1;
+        if (s_bound) s_bound();
+        return true;
+    }
+    auto scene = CCDirector::get()->getRunningScene();
+    if (!scene || scene->getChildByType<FLAlertLayer>(0)) return false; // a window is open
+    if (!PlayLayer::get() && !scene->getChildByType<MenuLayer>(0)) return false;
+    for (int i = 0; i < BIND_COUNT; i++)
+        if (saved(BINDS[i].key, 0) == key) {
+            runBind(i);
+            return true;
+        }
+    return false;
+}
+
+#if GEODE_COMP_GD_VERSION >= 22090
+$execute {
+    KeyboardInputEvent().listen([](KeyboardInputData& data) {
+        return handleKey(static_cast<int>(data.key), data.action == KeyboardInputData::Action::Press, false);
+    }).leak();
+}
+#else
 class $modify(CCKeyboardDispatcher) {
 #if GEODE_COMP_GD_VERSION >= 22081
     bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat, double time) {
-        if (this->handle(static_cast<int>(key), down, repeat)) return true;
+        if (handleKey(static_cast<int>(key), down, repeat)) return true;
         return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, time);
     }
 #else
     bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat) {
-        if (this->handle(static_cast<int>(key), down, repeat)) return true;
+        if (handleKey(static_cast<int>(key), down, repeat)) return true;
         return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat);
     }
 #endif
-    bool handle(int key, bool down, bool repeat) {
-        if (!down || repeat || key <= 0) return false;
-        if (s_waiting >= 0) {
-            // Escape clears the bind
-            store(BINDS[s_waiting].key, key == static_cast<int>(KEY_Escape) ? 0 : key);
-            s_waiting = -1;
-            if (s_bound) s_bound();
-            return true;
-        }
-        auto scene = CCDirector::get()->getRunningScene();
-        if (!scene || scene->getChildByType<FLAlertLayer>(0)) return false; // a window is open
-        if (!PlayLayer::get() && !scene->getChildByType<MenuLayer>(0)) return false;
-        for (int i = 0; i < BIND_COUNT; i++)
-            if (saved(BINDS[i].key, 0) == key) {
-                runBind(i);
-                return true;
-            }
-        return false;
-    }
 };
+#endif
 #endif
 
 static void addMozButton(CCNode* layer, char const* menuID) {
@@ -1848,9 +1932,6 @@ class $modify(MozPlayLayer, PlayLayer) {
     }
 
     void switchStart(int step) {
-#if GEODE_COMP_GD_VERSION >= 22090
-        toast("StartPos Switch is not available on 2.209 yet");
-#else
         auto& list = m_fields->starts;
         if (list.empty()) return;
         std::sort(list.begin(), list.end(), [](auto a, auto b) { return a->getPositionX() < b->getPositionX(); });
@@ -1858,11 +1939,17 @@ class $modify(MozPlayLayer, PlayLayer) {
         m_fields->start = (m_fields->start + 1 + step + count) % count - 1;
         g.mode = Mode::Idle; // macros belong to one starting point
         m_isTestMode = true;
+        auto target = m_fields->start < 0 ? nullptr : list[m_fields->start];
+#if GEODE_COMP_GD_VERSION >= 22090
+        this->removeAllCheckpoints();
+        m_startPosObject = target;
+        if (target) this->loadStartPosObject(target);
+#else
         m_currentCheckpoint = nullptr;
-        this->setStartPosObject(m_fields->start < 0 ? nullptr : list[m_fields->start]);
+        this->setStartPosObject(target);
+#endif
         this->resetLevelFromStart();
         this->startMusic();
-#endif
     }
 
 

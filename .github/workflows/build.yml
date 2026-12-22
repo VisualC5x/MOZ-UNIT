@@ -2,6 +2,7 @@ name: Release MOZ Unit
 on:
   push:
     branches: [main, master]
+    paths-ignore: [README.md]
   workflow_dispatch:
 permissions:
   contents: write
@@ -105,7 +106,30 @@ jobs:
             cp "part/$gd-Win64.geode" "out/LNTB017.MOZ-UNIT.${pair#*:}.geode"
           done
           (cd out && zip ../MOZ-UNIT.ALL.zip *.geode)
-          gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md --latest
+          # one permanent release: files and notes are replaced on every build
+          title="MOZ Unit $TAG"
+          if gh release view moz-unit >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/moz-unit" -f sha="$GITHUB_SHA" -F force=true
+            gh release upload moz-unit out/*.geode MOZ-UNIT.ALL.zip --clobber
+            gh release edit moz-unit --title "$title" --notes-file CHANGELOG.md --latest
+          else
+            gh release create moz-unit out/*.geode MOZ-UNIT.ALL.zip --target "$GITHUB_SHA" --title "$title" --notes-file CHANGELOG.md --latest
+          fi
+      - name: Update README
+        run: |
+          python3 - <<'PY'
+          import os, re
+          home = "https://github.com/" + os.environ["GH_REPO"]
+          block = (f"<!--latest-->\n**Latest: {os.environ['TAG']}**\n\n"
+                   f"[Home]({home}) | [Download the latest release]({home}/releases/tag/moz-unit)\n<!--/latest-->")
+          text = open("README.md", encoding="utf-8").read()
+          text = re.sub(r"<!--latest-->.*?<!--/latest-->", lambda m: block, text, flags=re.S)
+          open("README.md", "w", encoding="utf-8").write(text)
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git diff --cached --quiet || { git commit -m "README: $TAG"; git pull --rebase origin "$GITHUB_REF_NAME"; git push origin "HEAD:$GITHUB_REF_NAME"; }
       - name: Delete temporary cache
         continue-on-error: true
         run: |
