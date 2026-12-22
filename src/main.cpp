@@ -150,6 +150,7 @@ struct Bot {
     int tickFrame = 0;                // frame at the start of that tick
     std::vector<Pt> path[2], bestPath[2];
     int stepKey = 0;                  // frame step keys being held
+    int session = 0;                  // changes with every new recording or loaded file
     float stepWait = 0.f;
 } g;
 
@@ -263,6 +264,7 @@ static bool useBest(int sl) {
 }
 static std::vector<MozInput> const& kept(int sl) { return useBest(sl) ? g.best[sl] : g.slot[sl]; }
 static std::vector<Pt> const& keptPath(int sl) { return useBest(sl) ? g.bestPath[sl] : g.path[sl]; }
+static size_t shownCount(int sl) { return g.mode == Mode::Record ? g.slot[sl].size() : kept(sl).size(); }
 
 static void keepBest(bool a, bool b) {
     bool const use[2] = {a && useBest(0), b && useBest(1)}; // decided before anything is copied
@@ -424,6 +426,7 @@ static void loadMacro(std::filesystem::path const& path) {
             if (!m.path[sl].empty() || std::any_of(m.inputs.begin(), m.inputs.end(),
                     [sl](MozInput const& in) { return in.player2 == (sl == 1); }))
                 clearSlot(sl);
+        g.session++;
         double scale = m.framerate > 0.f ? macroTps() / static_cast<double>(m.framerate) : 1.0;
         std::stable_sort(m.inputs.begin(), m.inputs.end(), byFrame);
         for (auto& in : m.inputs) {
@@ -461,7 +464,14 @@ static void restartLevel() {
         if (auto pause = CCDirector::get()->getRunningScene()->getChildByType<PauseLayer>(0)) {
             pause->onResume(nullptr);
         }
+        // no old checkpoint may survive: the run has to begin at the start
+        while (pl->m_checkpointArray && pl->m_checkpointArray->count() > 0) {
+            auto before = pl->m_checkpointArray->count();
+            pl->removeCheckpoint(false);
+            if (pl->m_checkpointArray->count() >= before) break;
+        }
         pl->resetLevelFromStart();
+        pl->startMusic();
     });
 }
 
@@ -474,6 +484,7 @@ static bool startRecord(int slot) {
     if (slot == 1) keepBest(true, false);
     releaseBot();
     clearQueue();
+    g.session++;
     g.mode = Mode::Record;
     g.simple = false;
     g.recSlot = slot;
@@ -495,6 +506,7 @@ static bool startSimple() {
     if (!PlayLayer::get()) return toast("Enter a level first"), false;
     releaseBot();
     clearQueue();
+    g.session++;
     g.mode = Mode::Record;
     g.simple = true;
     g.recSlot = 0;
@@ -957,16 +969,22 @@ static void httpGet(std::string const& url, std::function<void(web::WebResponse 
 #endif
 }
 
+static bool s_downloading = false;
+static std::string s_installed; // version downloaded in this session
+
 // replaces this mod's own .geode file, same place and same name
-static void downloadUpdate(std::string const& url) {
-    toast("Downloading update...");
-    queueInMainThread([url] {
-        httpGet(url, [](web::WebResponse const& res) {
+static void downloadUpdate(std::string const& url, std::string const& tag) {
+    s_downloading = true;
+    toast("Downloading " + tag + "...");
+    queueInMainThread([url, tag] {
+        httpGet(url, [tag](web::WebResponse const& res) {
+            s_downloading = false;
             if (!res.ok()) return toast("Download failed");
             ByteVector data = res.data();
             if (data.size() < 1000 || data[0] != 'P' || data[1] != 'K') return toast("Bad update file");
             if (!file::writeBinary(Mod::get()->getPackagePath(), data)) return toast("Could not replace the mod");
-            toast("Updated! Restart the game");
+            s_installed = tag;
+            toast("Installed " + tag + "! Restart the game");
         });
     });
 }
@@ -975,6 +993,11 @@ static void checkUpdate(bool manual) {
     std::string repo = MOZ_REPO;
     if (repo.empty()) {
         if (manual) toast("Updates work in GitHub release builds");
+        return;
+    }
+    // a new request would cancel a running download
+    if (s_downloading) {
+        if (manual) toast("Still downloading...");
         return;
     }
     httpGet("https://api.github.com/repos/" + repo + "/releases/latest", [manual](web::WebResponse const& res) {
@@ -992,18 +1015,24 @@ static void checkUpdate(bool manual) {
             for (auto const& a : assets.unwrap())
                 if (a["name"].asString().unwrapOr("") == MOZ_ASSET)
                     url = a["browser_download_url"].asString().unwrapOr("");
-        if (!latest || url.empty() || !(latest.unwrap() > Mod::get()->getVersion())) {
-            if (manual) toast("MOZ Unit is up to date");
+        if (!latest || url.empty()) {
+            if (manual) toast("Could not check for updates");
             return;
         }
-        auto notes = root["body"].asString().unwrapOr("");
-        if (notes.size() > 350) {
-            size_t cut = 350;
-            while (cut > 0 && (notes[cut] & 0xC0) == 0x80) cut--;
-            notes = notes.substr(0, cut) + "...";
+        if (!(latest.unwrap() > Mod::get()->getVersion())) {
+            if (manual) toast("You already have this version (" + Mod::get()->getVersion().toVString() + ")");
+            return;
         }
-        createQuickPopup(("New update " + tag).c_str(), notes, "Later", "Update",
-            [url](FLAlertLayer*, bool yes) { if (yes) downloadUpdate(url); });
+        if (tag == s_installed) {
+            if (manual) toast("You already installed " + tag + ". Restart the game");
+            return;
+        }
+        // automatic checks ask once per version, and never in the middle of a level
+        static std::string asked;
+        if (!manual && (asked == tag || PlayLayer::get())) return;
+        asked = tag;
+        createQuickPopup("New Update", "New version: " + tag, "Later", "Update",
+            [url, tag](FLAlertLayer*, bool yes) { if (yes && !s_downloading && s_installed != tag) downloadUpdate(url, tag); });
     });
 }
 
@@ -1546,7 +1575,7 @@ protected:
 
     void simpleView() {
         card(180.f, 100.f, 336.f, 128.f);
-        label(fmt::format("Simple Macro: {} inputs", kept(0).size() + kept(1).size()), 180.f, 148.f, .36f, YELLOW);
+        label(fmt::format("Simple Macro: {} inputs", shownCount(0) + shownCount(1)), 180.f, 148.f, .36f, YELLOW);
         label("No player selection, records what you play", 180.f, 130.f, .27f, GREY);
         button("Record", 98.f, 101.f, 150.f, [this] { if (startSimple()) close(); }, RED);
         button("Play", 262.f, 101.f, 150.f, [this] { if (startPlay(true, true)) close(); }, YELLOW);
@@ -1570,7 +1599,7 @@ protected:
             button(i ? "P2" : "P1", 120.f + i * 70.f, 150.f, 64.f, [this, i] { m_player = i; refresh(); },
                 on ? YELLOW : EDGE, on ? YELLOW : BUTTON, on ? DARK : GREY);
         }
-        label(fmt::format("{} inputs{}", kept(s).size(), s && !two ? " (needs 2-player)" : ""), 180.f, 128.f, .3f, GREY);
+        label(fmt::format("{} inputs{}", shownCount(s), s && !two ? " (needs 2-player)" : ""), 180.f, 128.f, .3f, GREY);
         button("Record", 98.f, 101.f, 150.f, [this, s] { if (startRecord(s)) close(); }, RED);
         button("Play", 262.f, 101.f, 150.f, [this, s] { if (startPlay(s == 0, s == 1)) close(); }, YELLOW);
         button("Save", 98.f, 75.f, 150.f, [s] {
@@ -2002,11 +2031,6 @@ class $modify(MenuLayer) {
         if (!MenuLayer::init()) return false;
         addMozButton(this, "bottom-menu");
         applyFps();
-        static bool checked = false;
-        if (!checked) {
-            checked = true;
-            checkUpdate(false);
-        }
         return true;
     }
 };
@@ -2029,6 +2053,15 @@ class $modify(CCScheduler) {
             g.stepOnce = true; // one frame per rendered frame while held
             g.stepWait = 1.f / 30.f;
         }
+        // look for a new release on the main menu: right away, then every 3 minutes
+        static auto nextCheck = std::chrono::steady_clock::time_point{};
+        if (!pl && std::chrono::steady_clock::now() >= nextCheck) {
+            auto scene = CCDirector::get()->getRunningScene();
+            if (scene && scene->getChildByType<MenuLayer>(0)) {
+                nextCheck = std::chrono::steady_clock::now() + std::chrono::minutes(3);
+                checkUpdate(false);
+            }
+        }
         // music follows the speed; only touched when it has to change
         static float applied = 1.f;
         static float external = 1.f;
@@ -2041,6 +2074,17 @@ class $modify(CCScheduler) {
             external += (std::clamp(dt / real, .1f, 4.f) - external) * .05f;
         else external = 1.f;
         float outside = std::abs(external - 1.f) > .08f ? std::round(external * 20.f) / 20.f : 1.f;
+        bool hold = running && opt("frameadv") && !rd.on && !an.on;
+        static bool held = false;
+        if (hold != held) {
+            if (auto audio = FMODAudioEngine::sharedEngine()) {
+                FMOD::ChannelGroup* master = nullptr;
+                if (audio->m_system && audio->m_system->getMasterChannelGroup(&master) == FMOD_OK && master) {
+                    master->setPaused(hold);
+                    held = hold;
+                }
+            }
+        }
         float mine = g.speed * (running ? g.slow : 1.f);
         float want = running ? mine * outside : 1.f;
         if (want != applied) {
@@ -2392,7 +2436,8 @@ class $modify(MozGameLayer, GJBaseGameLayer) {
         if (pl && static_cast<GJBaseGameLayer*>(pl) == this && opt("frameadv") && !rd.on && !an.on) {
             if (!g.stepOnce) return;
             g.stepOnce = false;
-            dt = 1.01f / static_cast<float>(macroTps());
+            float warp = std::clamp(m_gameState.m_timeWarp, .05f, 1.f);
+            dt = 1.0001f / (240.f * warp);
         }
         GJBaseGameLayer::update(dt);
     }
@@ -2426,10 +2471,12 @@ class $modify(MozPlayLayer, PlayLayer) {
     struct Fields {
         // what the game was doing when each checkpoint was placed
         struct Side { double yVel = 0.0, xVel = 0.0; bool ground = false, buffered = false; };
-        struct Saved { int frame = 0; Side p1, p2; };
+        struct Saved { int frame = 0; Side p1, p2; int session = -1; std::vector<MozInput> inputs[2]; size_t path[2] = {0, 0}; };
         std::unordered_map<CheckpointObject*, Saved> checkpoints;
         CCLabelBMFont* hud = nullptr;
         bool noclipped = false; // this attempt used noclip: don't save progress
+        bool ownMusic = false;  // song / time warp triggers: leave the music to the level
+        float syncWait = 0.f;
         int hidden = -1;        // player slot currently hidden
         CCMenu* step = nullptr;                  // frame advance buttons
         CCMenuItemSpriteExtra* stepItem = nullptr;
@@ -2503,6 +2550,8 @@ class $modify(MozPlayLayer, PlayLayer) {
     void addObject(GameObject* object) {
         PlayLayer::addObject(object);
         if (!object) return;
+        if (object->m_objectID == 1934 || object->m_objectID == 3605 || object->m_objectID == 1935)
+            m_fields->ownMusic = true;
         if (object->m_objectID == 31)
             m_fields->starts.push_back(static_cast<StartPosObject*>(object));
         auto type = object->m_objectType;
@@ -2750,19 +2799,41 @@ class $modify(MozPlayLayer, PlayLayer) {
         this->showFrameButtons();
     }
 
+    void storeCheckpoint(CheckpointObject* cp) {
+        if (g.mode == Mode::Play) return;
+        PlayLayer::storeCheckpoint(cp);
+    }
+
     CheckpointObject* createCheckpoint() {
         auto cp = PlayLayer::createCheckpoint();
         if (cp && m_player1 && m_player2) {
             auto side = [](PlayerObject* p) {
                 return Fields::Side{p->m_yVelocity, p->m_platformerXVelocity, p->m_isOnGround, p->m_jumpBuffered};
             };
-            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2)};
+            m_fields->checkpoints[cp] = {curFrame(this), side(m_player1), side(m_player2), g.session,
+                {g.slot[0], g.slot[1]}, {g.path[0].size(), g.path[1].size()}};
         }
         return cp;
     }
 
+    void syncMusic(float dt) {
+        if ((m_fields->syncWait -= dt) > 0.f) return;
+        m_fields->syncWait = .5f;
+        if (g.mode == Mode::Idle || rd.on || an.on || opt("frameadv") || m_fields->ownMusic ||
+            m_isPracticeMode || m_isTestMode || m_levelSettings->m_platformerMode ||
+            !m_player1 || m_player1->m_isDead || m_gameState.m_levelTime < .5) return;
+        auto audio = FMODAudioEngine::sharedEngine();
+        if (!audio) return;
+        double want = (m_levelSettings->m_songOffset + m_gameState.m_levelTime) * 1000.0;
+        double have = audio->getMusicTimeMS(0);
+        // small differences are left alone: jumping in the song is audible
+        if (have > 0.0 && std::abs(have - want) > 150.0)
+            audio->setMusicTimeMS(static_cast<unsigned int>(want), true, 0);
+    }
+
     void postUpdate(float dt) {
         PlayLayer::postUpdate(dt);
+        this->syncMusic(dt);
         if (toolsActive()) m_fields->noclipped = true;
         this->drawHitboxes();
         this->drawMarks();
@@ -2819,7 +2890,7 @@ class $modify(MozPlayLayer, PlayLayer) {
             if (show) m_fields->startLabel->setString(
                 fmt::format("{}/{}", m_fields->start + 1, m_fields->starts.size()).c_str());
         }
-        if (opt("autocp") && m_isPracticeMode && m_player1 && !m_player1->m_isDead) {
+        if (opt("autocp") && g.mode != Mode::Play && m_isPracticeMode && m_player1 && !m_player1->m_isDead) {
             int frame = curFrame(this);
             if (frame - m_fields->lastCheckpoint >= macroTps()) {
                 m_fields->lastCheckpoint = frame;
@@ -2898,11 +2969,13 @@ class $modify(MozPlayLayer, PlayLayer) {
         // practice fix: the frame clock continues exactly from the checkpoint,
         // otherwise everything recorded before it gets cut off
         int frame = 0;
+        Fields::Saved const* snap = nullptr; // inputs as they were at the checkpoint
         if (m_checkpointArray && m_checkpointArray->count() > 0) {
             auto cp = static_cast<CheckpointObject*>(m_checkpointArray->lastObject());
             auto it = m_fields->checkpoints.find(cp);
             if (it != m_fields->checkpoints.end()) {
                 auto const& saved = it->second;
+                if (saved.session == g.session) snap = &saved;
                 m_gameState.m_currentProgress = saved.frame;
                 auto restore = [](PlayerObject* p, Fields::Side const& v) {
                     p->m_yVelocity = v.yVel;
@@ -2949,19 +3022,17 @@ class $modify(MozPlayLayer, PlayLayer) {
             for (int sl = 0; sl < 2; sl++) {
                 if (!g.simple && sl != g.recSlot && !(g.fillP1 && sl == 0)) continue;
                 auto& s = g.slot[sl];
-                std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
-                // release anything still held at the checkpoint
-                std::unordered_map<int, bool> held;
+                if (snap) s = snap->inputs[sl]; // nothing before the checkpoint can get lost
+                else std::erase_if(s, [frame](MozInput const& in) { return static_cast<int>(in.frame) >= frame; });
+                std::map<int, bool> held;
                 for (auto const& in : s) held[in.button] = in.down;
-                for (auto [button, down] : held)
-                    if (down) s.emplace_back(frame, button, sl == 1, false);
-                // record buttons the game still holds after the respawn
+                // add an input only where the game differs from the recording
                 auto p = sl ? m_player2 : m_player1;
-                // a second icon outside 2-player levels has no input of its own
-                if (frame > 0 && p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode)))
-                    for (int button = 1; button <= 3; button++)
-                        if (p->m_holdingButtons[button])
-                            s.emplace_back(frame, button, sl == 1, true);
+                bool own = frame > 0 && p && (sl == 0 || (m_levelSettings->m_twoPlayerMode && m_gameState.m_isDualMode));
+                for (int button = 1; button <= 3; button++) {
+                    bool now = own && p->m_holdingButtons[button];
+                    if (now != held[button]) s.emplace_back(frame, button, sl == 1, now);
+                }
             }
         g.queue = merged(g.playSlot[0], g.playSlot[1]);
         g.next = 0;

@@ -1,3 +1,14 @@
+# Playback and music
+- Record and Play always start from the beginning of the level
+- Frame Advance steps exactly one frame and pauses the music
+- The song is kept in sync while the bot records or plays
+
+# Latest fixes
+- Recorded inputs are copied at every checkpoint, so none get lost
+- No more extra release/press pairs after a respawn
+- Shorter update popup, checked automatically on the main menu
+- Each build has its own version tag
+
 # v1.8.1
 - Fixed practice mode recording losing the start of the level
 - Exact player state is restored on checkpoint respawn
