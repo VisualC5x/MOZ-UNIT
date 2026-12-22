@@ -106,11 +106,12 @@ jobs:
             cp "part/$gd-Win64.geode" "out/LNTB017.MOZ-UNIT.${pair#*:}.geode"
           done
           (cd out && zip ../MOZ-UNIT.ALL.zip *.geode)
+          echo "$TAG" > version.txt
           # every build is its own release, tagged with its version
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" out/*.geode MOZ-UNIT.ALL.zip --clobber
+            gh release upload "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --clobber
           else
-            gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes-file CHANGELOG.md --latest
+            gh release create "$TAG" out/*.geode MOZ-UNIT.ALL.zip version.txt --target "$GITHUB_SHA" --title "MOZ Unit $TAG" --notes "Version $TAG is here" --latest
           fi
       - name: Update README
         run: |

@@ -15,6 +15,11 @@
         ]
     },
     "dependencies": {
-        "eclipse.ffmpeg-api": ">=2.0.0"
+        "eclipse.ffmpeg-api": {
+            "version": ">=2.0.0",
+            "platforms": [
+                "win"
+            ]
+        }
     }
 }

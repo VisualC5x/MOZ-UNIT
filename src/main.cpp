@@ -45,7 +45,9 @@ static std::string pathText(std::filesystem::path const& p) {
 }
 
 // video encoder: ffmpeg.exe on Windows 2.207 / 2.209, the FFmpeg API mod elsewhere
-#if defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION != 22081
+#if defined(GEODE_IS_ANDROID)
+#define MOZ_NO_RENDER
+#elif defined(GEODE_IS_WINDOWS) && GEODE_COMP_GD_VERSION != 22081
 #define MOZ_FFMPEG_EXE
 #include <Windows.h>
 #elif GEODE_COMP_GD_VERSION >= 22090
@@ -664,7 +666,7 @@ static struct Render {
     float songStart = 0.f;
 #ifdef MOZ_FFMPEG_EXE
     HANDLE pipe = nullptr, process = nullptr;
-#else
+#elif !defined(MOZ_NO_RENDER)
     std::unique_ptr<ffmpeg::events::Recorder> rec;
 #endif
 } rd;
@@ -752,6 +754,10 @@ static bool videoWrite() {
     }
     return true;
 }
+#elif defined(MOZ_NO_RENDER)
+static void videoClose() {}
+static std::string videoOpen(bool) { return "Render is not available on Android"; }
+static bool videoWrite() { return false; }
 #else
 // FFmpeg API 1.x returns bool, 2.x returns Result
 template <class T> static bool worked(T const& r) {
@@ -817,6 +823,9 @@ static void finishRender(std::string const& msg) {
 }
 
 static void startRender() {
+#ifdef MOZ_NO_RENDER
+    return toast("Render is not available on Android");
+#endif
     if (rd.on || rd.pending) return toast("Already rendering");
     if (!PlayLayer::get()) return toast("Enter a level first");
     if (g.slot[0].empty() && g.slot[1].empty()) return toast("Record or load a bot first");
@@ -989,6 +998,47 @@ static void downloadUpdate(std::string const& url, std::string const& tag) {
     });
 }
 
+static void offerUpdate(std::string const& tag, std::string const& url, bool manual) {
+    auto latest = VersionInfo::parse(tag);
+    if (!latest || url.empty()) {
+        if (manual) toast("Bad release: " + tag);
+        return;
+    }
+    if (!(latest.unwrap() > Mod::get()->getVersion())) {
+        if (manual) toast("You already have this version (" + Mod::get()->getVersion().toVString() + ")");
+        return;
+    }
+    if (tag == s_installed) {
+        if (manual) toast("You already installed " + tag + ". Restart the game");
+        return;
+    }
+    // automatic checks ask once per version, and never in the middle of a level
+    static std::string asked;
+    if (!manual && (asked == tag || PlayLayer::get())) return;
+    asked = tag;
+    createQuickPopup("New Update", "Version " + tag + " is here", "Later", "Update",
+        [url, tag](FLAlertLayer*, bool yes) { if (yes && !s_downloading && s_installed != tag) downloadUpdate(url, tag); });
+}
+
+static void checkFromApi(std::string const& repo, bool manual) {
+    httpGet("https://api.github.com/repos/" + repo + "/releases/latest", [manual](web::WebResponse const& res) {
+        auto json = res.json();
+        if (!res.ok() || !json) {
+            if (manual) toast(fmt::format("Could not check for updates (error {})", res.code()));
+            return;
+        }
+        auto root = json.unwrap();
+        auto title = root["name"].asString().unwrapOr("");
+        auto tag = title.substr(title.find_last_of(' ') + 1); // "MOZ Unit v1.6.12"
+        std::string url;
+        if (auto assets = root["assets"].asArray())
+            for (auto const& a : assets.unwrap())
+                if (a["name"].asString().unwrapOr("") == MOZ_ASSET)
+                    url = a["browser_download_url"].asString().unwrapOr("");
+        offerUpdate(tag, url, manual);
+    });
+}
+
 static void checkUpdate(bool manual) {
     std::string repo = MOZ_REPO;
     if (repo.empty()) {
@@ -1000,39 +1050,16 @@ static void checkUpdate(bool manual) {
         if (manual) toast("Still downloading...");
         return;
     }
-    httpGet("https://api.github.com/repos/" + repo + "/releases/latest", [manual](web::WebResponse const& res) {
-        auto json = res.json();
-        if (!res.ok() || !json) {
-            if (manual) toast("Could not check for updates");
+    std::string home = "https://github.com/" + repo + "/releases/";
+    httpGet(home + "latest/download/version.txt", [repo, home, manual](web::WebResponse const& res) {
+        auto text = res.string();
+        std::string tag = res.ok() && text ? text.unwrap() : std::string();
+        while (!tag.empty() && std::isspace(static_cast<unsigned char>(tag.back()))) tag.pop_back();
+        if (tag.empty() || !VersionInfo::parse(tag)) {
+            queueInMainThread([repo, manual] { checkFromApi(repo, manual); });
             return;
         }
-        auto root = json.unwrap();
-        auto title = root["name"].asString().unwrapOr("");
-        auto tag = title.substr(title.find_last_of(' ') + 1); // "MOZ Unit v1.6.12"
-        auto latest = VersionInfo::parse(tag);
-        std::string url;
-        if (auto assets = root["assets"].asArray())
-            for (auto const& a : assets.unwrap())
-                if (a["name"].asString().unwrapOr("") == MOZ_ASSET)
-                    url = a["browser_download_url"].asString().unwrapOr("");
-        if (!latest || url.empty()) {
-            if (manual) toast("Could not check for updates");
-            return;
-        }
-        if (!(latest.unwrap() > Mod::get()->getVersion())) {
-            if (manual) toast("You already have this version (" + Mod::get()->getVersion().toVString() + ")");
-            return;
-        }
-        if (tag == s_installed) {
-            if (manual) toast("You already installed " + tag + ". Restart the game");
-            return;
-        }
-        // automatic checks ask once per version, and never in the middle of a level
-        static std::string asked;
-        if (!manual && (asked == tag || PlayLayer::get())) return;
-        asked = tag;
-        createQuickPopup("New Update", "New version: " + tag, "Later", "Update",
-            [url, tag](FLAlertLayer*, bool yes) { if (yes && !s_downloading && s_installed != tag) downloadUpdate(url, tag); });
+        offerUpdate(tag, home + "download/" + tag + "/" + MOZ_ASSET, manual);
     });
 }
 
@@ -1563,7 +1590,11 @@ protected:
             store("render-fps", fps == 60 ? 30 : 60);
             refresh();
         });
+#ifdef MOZ_NO_RENDER
+        button("Not on Android", 98.f, 115.f, 150.f, [] { startRender(); });
+#else
         button("Render Full Bot", 98.f, 115.f, 150.f, [this] { close(); startRender(); }, YELLOW);
+#endif
         button("Stop Render", 262.f, 115.f, 150.f, [] { finishRender("Render saved"); }, RED);
         button("Frame Counter", 98.f, 85.f, 150.f, [this] { close(); FramePopup::open(); });
         button("Open Folder", 262.f, 85.f, 150.f, [] { (void)utils::file::openFolder(toGeode(renderDir())); });
